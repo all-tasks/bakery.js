@@ -93,7 +93,7 @@ describe('module "router" - class "Route"', async () => {
     const route = new Route('GET', 'GET:/api/users');
     expect(() => {
       route.updateMeta([]);
-    }).toThrow();
+    }).toThrow('meta must be an object');
     const meta = { name: 'get users' };
     route.updateMeta(meta);
     expect(route.meta).toEqual(meta);

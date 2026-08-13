@@ -3,11 +3,9 @@
 import type { Serve } from 'bun';
 import { serve } from 'bun';
 
-import { createContext } from './context.js';
+import { createFetchHandler } from './fetchHandler.js';
 
-import { runSteps } from './steps.js';
-
-import type { BakeryOptions, Context, Step } from './types.js';
+import type { BakeryOptions, Step } from './types.js';
 
 class Bakery extends EventTarget {
   #steps: Step[] = [];
@@ -15,23 +13,9 @@ class Bakery extends EventTarget {
   constructor(options: BakeryOptions = {}) {
     super();
 
-    const bakery = this;
-
     serve({
       ...options,
-      async fetch(req: Request): Promise<Response> {
-        let context: Context | undefined;
-        try {
-          context = createContext(req);
-          await runSteps([...bakery.#steps], context);
-          return context.response();
-        } catch (error) {
-          console.error(error);
-          return new Response(null, {
-            status: 500,
-          });
-        }
-      },
+      fetch: createFetchHandler(this.#steps, options),
     } as Serve.Options<undefined, never>);
 
     this.add = this.addSteps.bind(this);

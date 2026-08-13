@@ -1,3 +1,4 @@
+import { createProvidedState } from '#lib/provide';
 import type { Step } from '#lib/types';
 import validateArgument from './validateArgument.js';
 
@@ -22,7 +23,7 @@ class Route {
     },
   });
 
-  #meta: Record<string, unknown> = {};
+  #metaState = createProvidedState<Record<string, unknown>>({}, 'meta');
 
   constructor(method: string, routePath: string, ...steps: Step[]) {
     validateArgument.all({ method, routePath, steps });
@@ -54,7 +55,7 @@ class Route {
       },
       meta: {
         enumerable: true,
-        get: () => Object.freeze({ ...this.#meta }),
+        get: () => this.#metaState.getView(),
       },
     });
   }
@@ -83,7 +84,7 @@ class Route {
       throw new TypeError('meta must be an object');
     }
 
-    this.#meta = { ...this.#meta, ...meta };
+    this.#metaState.update(meta as Record<string, unknown>);
 
     return this;
   }

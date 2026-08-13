@@ -11,13 +11,30 @@ export interface Cookies {
   [key: string]: string;
 }
 
-export type BakeryOptions = Partial<ServeOptions>;
+export type BakeryOptions = Partial<ServeOptions> & {
+  /**
+   * Last-resort handler for errors that escape the step chain entirely (e.g. thrown before any
+   * step runs, or thrown by an error-boundary step itself). Return a Response to replace the
+   * default bare 500; return/resolve undefined to keep the default behavior.
+   */
+  onError?: (error: unknown, req: Request) => Response | undefined | Promise<Response | undefined>;
+};
+
+export interface ProvideHandle<T extends object = Record<string, unknown>> {
+  update(patch: Partial<T>): void;
+  replace(next: T): void;
+  seal(): void;
+}
 
 export interface Context {
   req: Request;
   request: Req;
   response: Res;
   route?: Route;
+  /** bakery-generated request id, always present. */
+  requestId: string;
+  /** value of the incoming `X-Request-Id` header, if the client sent one. */
+  externalRequestId?: string;
   steps: {
     readonly length: number;
     readonly value: Step[];
@@ -31,8 +48,9 @@ export interface Context {
   };
   throw: (error: Error) => never;
   next: () => Promise<void>;
+  provide<T extends object>(name: string, initial: T): ProvideHandle<T>;
 }
 
 export type Step = (context: Context) => Promise<void> | void;
 
-export type ErrorHandler = Record<string, never>;
+export type ErrorHandler = (error: unknown, context: Context) => void | Promise<void>;
