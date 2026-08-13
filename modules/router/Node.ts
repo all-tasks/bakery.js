@@ -1,8 +1,7 @@
-import validateArgument from './validateArgument.js';
+import type { Step } from '#lib/types';
 
 import Route from './Route.js';
-
-import { type Step } from '#lib/types';
+import validateArgument from './validateArgument.js';
 
 class Node {
   #segment: string;
@@ -51,11 +50,11 @@ class Node {
     });
   }
 
-  readonly segment: string;
-  readonly params: string[];
-  readonly steps: Step[];
-  readonly nodes: Record<string, Node>;
-  readonly routes: Record<string, Route>;
+  readonly segment!: string;
+  readonly params!: string[];
+  readonly steps!: Step[];
+  readonly nodes!: Record<string, Node>;
+  readonly routes!: Record<string, Route>;
 
   addParams(...params: string[]): Node {
     if (params.length === 0) {
@@ -142,7 +141,7 @@ class Node {
         }
       });
     } catch (error) {
-      console.error(`mergeNode error: ${error.message}`);
+      console.error(`mergeNode error: ${error instanceof Error ? error.message : error}`);
       throw error;
     }
 
@@ -163,7 +162,7 @@ class Node {
     return this.#routes[method];
   }
 
-  toString(replacer?, space?: number): string {
+  toString(replacer?: Parameters<typeof JSON.stringify>[1], space?: number): string {
     return JSON.stringify(this, replacer, space);
   }
 }

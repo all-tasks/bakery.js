@@ -1,30 +1,30 @@
-/* eslint-disable no-underscore-dangle */
-
+import type { Step } from '#lib/types';
 import validateArgument from './validateArgument.js';
 
-import { type Step } from '#lib/types';
-
 class Route {
-  #method;
+  #method: string;
 
-  #path;
+  #path: string;
 
   #steps: Step[] = [];
 
   #proxy = new Proxy(this, {
     get(target, property) {
-      return property === 'proxy' || typeof target[property] === 'function'
+      if (typeof property !== 'string') {
+        return undefined;
+      }
+      return property === 'proxy' || typeof target[property as keyof Route] === 'function'
         ? undefined
-        : target[property];
+        : target[property as keyof Route];
     },
     set() {
       throw new Error('route is immutable');
     },
   });
 
-  #meta;
+  #meta: Record<string, unknown> = {};
 
-  constructor(method, routePath, ...steps) {
+  constructor(method: string, routePath: string, ...steps: Step[]) {
     validateArgument.all({ method, routePath, steps });
 
     this.#method = method;
@@ -59,13 +59,13 @@ class Route {
     });
   }
 
-  readonly method: string;
-  readonly path: string;
-  readonly steps: Step[];
-  readonly proxy: Route;
-  readonly meta: Record<string, unknown>;
+  readonly method!: string;
+  readonly path!: string;
+  readonly steps!: Step[];
+  readonly proxy!: Route;
+  readonly meta!: Record<string, unknown>;
 
-  addSteps(...steps) {
+  addSteps(...steps: Step[]) {
     if (steps.length === 0) {
       console.warn('no steps to add');
       return this;
@@ -78,7 +78,7 @@ class Route {
     return this;
   }
 
-  updateMeta(meta) {
+  updateMeta(meta: unknown) {
     if (typeof meta !== 'object' || meta === null || Array.isArray(meta)) {
       throw new TypeError('meta must be an object');
     }
@@ -88,11 +88,11 @@ class Route {
     return this;
   }
 
-  toString(space) {
+  toString(space?: number) {
     return JSON.stringify(this, ['method', 'path', 'meta'], space);
   }
 
-  static parseRoutePath(routePath) {
+  static parseRoutePath(routePath: unknown) {
     try {
       if (typeof routePath !== 'string' || !routePath) {
         throw new TypeError('routePath must be a non-empty string');

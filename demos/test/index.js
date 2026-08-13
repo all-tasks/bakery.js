@@ -13,7 +13,6 @@ serve({
 
 const host = `http://localhost:${port}`;
 
-await fetch(`${host}`)
-  .then((res) => {
-    console.debug({ res, statusText: res.statusText });
-  });
+await fetch(`${host}`).then((res) => {
+  console.debug({ res, statusText: res.statusText });
+});

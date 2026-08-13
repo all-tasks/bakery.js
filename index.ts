@@ -1,8 +1,7 @@
 import Bakery from '#lib';
 
 export default Bakery;
-export { Bakery };
 
+export type { BodyType, Context, Cookies, Req, Res, Step } from '#lib/types';
 export * from '#modules';
-
-export type { Context, Step, Req, Res, BodyType, Cookies } from '#lib/types';
+export { Bakery };

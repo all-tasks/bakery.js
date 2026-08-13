@@ -1,5 +1,4 @@
-import { get } from 'node:http';
-import { Step, Context } from './types';
+import type { Context, Step } from './types';
 
 /**
  * runSteps - Executes a sequence of steps(function).

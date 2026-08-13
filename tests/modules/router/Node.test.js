@@ -1,43 +1,61 @@
-/* eslint-disable no-new */
-
-import {
-  describe, test, expect,
-} from 'vitest';
+import { describe, expect, test } from 'vitest';
 
 import { Node } from '#modules/router';
 
 describe('module "router" - class "Node"', async () => {
   test('validate arguments', async () => {
-    expect(() => { new Node(); }).toThrow();
-    expect(() => { new Node(true, true); }).toThrow();
-    expect(() => { new Node('@@', true); }).toThrow();
-    expect(() => { new Node('users', true); }).toThrow();
-    expect(() => { new Node('users'); }).not.toThrow();
+    expect(() => {
+      new Node();
+    }).toThrow();
+    expect(() => {
+      new Node(true, true);
+    }).toThrow();
+    expect(() => {
+      new Node('@@', true);
+    }).toThrow();
+    expect(() => {
+      new Node('users', true);
+    }).toThrow();
+    expect(() => {
+      new Node('users');
+    }).not.toThrow();
   });
   test('all "node" properties are readonly', async () => {
     const node = new Node('users');
     Object.keys(node).forEach((key) => {
-      expect(() => { node[key] = true; }).toThrow();
+      expect(() => {
+        node[key] = true;
+      }).toThrow();
     });
   });
   test('set "segment", and readonly', async () => {
     const node = new Node('users');
     expect(node.segment).toBe('users');
-    expect(() => { node.segment = 'users'; }).toThrow();
+    expect(() => {
+      node.segment = 'users';
+    }).toThrow();
   });
   test('set "segments" as a parameter', async () => {
     const node = new Node(':userId');
     expect(node.segment).toBe(':param');
     expect(node.params).toEqual(['userId']);
-    expect(() => { node.params = ['users']; }).toThrow();
-    expect(() => { node.params.push('users'); }).toThrow();
+    expect(() => {
+      node.params = ['users'];
+    }).toThrow();
+    expect(() => {
+      node.params.push('users');
+    }).toThrow();
   });
   test('set "steps", and readonly', async () => {
     function first() {}
     const node = new Node('users', first);
     expect(node.steps).toEqual([first]);
-    expect(() => { node.steps = [first]; }).toThrow();
-    expect(() => { node.steps.push(first); }).toThrow();
+    expect(() => {
+      node.steps = [first];
+    }).toThrow();
+    expect(() => {
+      node.steps.push(first);
+    }).toThrow();
   });
   test('method "addParams"', async () => {
     const node = new Node(':userId');
@@ -45,7 +63,9 @@ describe('module "router" - class "Node"', async () => {
     expect(node.addParams().params.length).toBe(1);
     expect(node.addParams(':id').params.length).toBe(2);
     expect(node.params).toEqual(['userId', 'id']);
-    expect(() => { node.addParams(':@'); }).toThrow();
+    expect(() => {
+      node.addParams(':@');
+    }).toThrow();
   });
   test('method "addSteps"', async () => {
     function first() {}
@@ -54,12 +74,16 @@ describe('module "router" - class "Node"', async () => {
     expect(node.steps.length).toBe(1);
     expect(node.addSteps(second).steps.length).toBe(2);
     expect(node.steps).toEqual([first, second]);
-    expect(() => { node.addSteps({}); }).toThrow();
+    expect(() => {
+      node.addSteps({});
+    }).toThrow();
   });
   test('method "addNode"', async () => {
     const node = new Node('users');
     expect(Object.keys(node.nodes).length).toBe(0);
-    expect(() => { node.addNode(); }).toThrow();
+    expect(() => {
+      node.addNode();
+    }).toThrow();
     expect(node.addNode('current')).toBeInstanceOf(Node);
     expect(Object.keys(node.nodes).length).toBe(1);
     node.addNode(':userId');
@@ -77,8 +101,12 @@ describe('module "router" - class "Node"', async () => {
     other.addSteps(() => {});
     other.addNode(':userId').addNode(':action');
     other.addRoute('GET', 'GET:/api/users');
-    expect(() => { node.mergeNode(); }).toThrow();
-    expect(() => { node.mergeNode(other); }).not.toThrow();
+    expect(() => {
+      node.mergeNode();
+    }).toThrow();
+    expect(() => {
+      node.mergeNode(other);
+    }).not.toThrow();
     expect(node.params.length).toBe(1);
     expect(node.steps.length).toBe(1);
     expect(Object.values(node.nodes).length).toBe(1);
@@ -88,14 +116,24 @@ describe('module "router" - class "Node"', async () => {
   test('method "addRoute"', async () => {
     const node = new Node('users');
     expect(Object.keys(node.routes).length).toBe(0);
-    expect(() => { node.addRoute(); }).toThrow();
-    expect(() => { node.addRoute('GET'); }).toThrow();
-    expect(() => { node.addRoute('GET', 'GET:/api/users'); }).not.toThrow();
-    expect(() => { node.addRoute('GET', 'GET:/api/users', () => {}); }).toThrow();
+    expect(() => {
+      node.addRoute();
+    }).toThrow();
+    expect(() => {
+      node.addRoute('GET');
+    }).toThrow();
+    expect(() => {
+      node.addRoute('GET', 'GET:/api/users');
+    }).not.toThrow();
+    expect(() => {
+      node.addRoute('GET', 'GET:/api/users', () => {});
+    }).toThrow();
     expect(Object.keys(node.routes).length).toBe(1);
   });
   test('method "toString"', async () => {
     const node = new Node('users');
-    expect(node.toString()).toBe('{"segment":"users","params":[],"steps":[],"nodes":{},"routes":{}}');
+    expect(node.toString()).toBe(
+      '{"segment":"users","params":[],"steps":[],"nodes":{},"routes":{}}',
+    );
   });
 });

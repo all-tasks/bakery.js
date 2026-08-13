@@ -1,0 +1,16 @@
+{
+  "$schema": "https://raw.githubusercontent.com/streetsidesoftware/cspell/main/cspell.schema.json",
+  "version": "0.2",
+  "language": "en",
+  "ignorePaths": [
+    "node_modules/**",
+    "coverage/**",
+    "blueprint/**",
+    "docs.local/**",
+    "bun.lockb",
+    "yarn.lock",
+    "*.tsbuildinfo",
+    ".codebase-memory/**"
+  ],
+  "words": ["mattpocock", "actioned", "Zhao", "macaron", "wiseinfo", "airbnb", "vitest", "biomejs"]
+}

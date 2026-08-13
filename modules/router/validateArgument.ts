@@ -2,7 +2,11 @@ import http from 'node:http';
 
 const validMethods = http.METHODS || ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'];
 
-const validateArgument = {
+interface Validators {
+  [key: string]: (value: unknown) => void;
+}
+
+const validateArgument: Validators = {
   method(value) {
     if (typeof value !== 'string' || !value.match(/^[A-Z-]+$/)) {
       throw new TypeError('method must be an uppercase string, like "GET" or "POST"');
@@ -46,13 +50,19 @@ const validateArgument = {
       throw new TypeError('methodSteps must be an object');
     }
     Object.entries(value).forEach(([key, val]) => {
-      this.method(key);
-      this.steps(val);
+      validateArgument.method(key);
+      validateArgument.steps(val);
     });
   },
 
   all(value) {
-    Object.entries(value).forEach(([key, val]) => (this[key] ? this[key](val) : console.warn(`${key} validator not found`)));
+    Object.entries(value as Record<string, unknown>).forEach(([key, val]) => {
+      if (validateArgument[key]) {
+        validateArgument[key](val);
+      } else {
+        console.warn(`${key} validator not found`);
+      }
+    });
   },
 };
 

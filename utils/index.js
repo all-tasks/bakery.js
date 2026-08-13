@@ -1,5 +1,3 @@
 import deepProxy from './deepProxy.js';
 
-export {
-  deepProxy,
-};
+export { deepProxy };

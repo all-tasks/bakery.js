@@ -1,6 +1,4 @@
-import {
-  describe, test, expect,
-} from 'vitest';
+import { describe, expect, test } from 'vitest';
 
 import runSteps from '#lib/steps';
 
@@ -70,7 +68,7 @@ describe('lib - function "runSteps"', async () => {
     runSteps(steps, {});
   });
 
-  test('can\'n edit steps props', async () => {
+  test("can'n edit steps props", async () => {
     let steps = [
       async function step1() {
         this.steps.length = 0;
@@ -143,13 +141,11 @@ describe('lib - function "runSteps"', async () => {
             this.order.push(2.2);
           },
         );
-        this.steps.insert(
-          async function step2dot3() {
-            this.order.push(2.3);
-            this.steps.next();
-            this.order.push(2.3);
-          },
-        );
+        this.steps.insert(async function step2dot3() {
+          this.order.push(2.3);
+          this.steps.next();
+          this.order.push(2.3);
+        });
         this.steps.next();
         this.order.push(2);
       },

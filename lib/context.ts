@@ -1,8 +1,8 @@
-import { createRequest, type Req } from './request.js';
+import { createRequest } from './request.js';
 
-import { createResponse, type Res } from './response.js';
+import { createResponse } from './response.js';
 
-import { Context } from './types.js';
+import type { Context } from './types.js';
 
 function createContext(req: Request): Context {
   return {

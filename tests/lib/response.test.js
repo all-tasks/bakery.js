@@ -1,6 +1,4 @@
-import {
-  describe, test, expect, vi,
-} from 'vitest';
+import { describe, expect, test, vi } from 'vitest';
 
 import createResponse from '#lib/response';
 
@@ -16,20 +14,30 @@ describe('lib - function "createResponse"', async () => {
   });
 
   test('create response with invalid status code', async () => {
-    expect(() => { createResponse({ status: 0 }); }).toThrow();
+    expect(() => {
+      createResponse({ status: 0 });
+    }).toThrow();
   });
 
   test('create response with invalid message', async () => {
-    expect(() => { createResponse({ message: 0 }); }).toThrow();
+    expect(() => {
+      createResponse({ message: 0 });
+    }).toThrow();
   });
 
   test('create response with invalid headers', async () => {
-    expect(() => { createResponse({ headers: 0 }); }).toThrow();
-    expect(() => { createResponse({ headers: { object: {} } }); }).toThrow();
+    expect(() => {
+      createResponse({ headers: 0 });
+    }).toThrow();
+    expect(() => {
+      createResponse({ headers: { object: {} } });
+    }).toThrow();
   });
 
   test('create response with invalid type', async () => {
-    expect(() => { createResponse({ type: 0 }); }).toThrow();
+    expect(() => {
+      createResponse({ type: 0 });
+    }).toThrow();
   });
 
   test('set type when creating response', async () => {
@@ -173,6 +181,8 @@ describe('lib - function "createResponse"', async () => {
 
   test('set body with invalid type', async () => {
     const response = createResponse();
-    expect(() => { response.invalid = 'invalid'; }).toThrow();
+    expect(() => {
+      response.invalid = 'invalid';
+    }).toThrow();
   });
 });

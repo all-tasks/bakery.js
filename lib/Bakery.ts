@@ -1,6 +1,7 @@
 #!/usr/bin/env bun
 
-import { serve, type ServeOptions } from 'bun';
+import type { Serve } from 'bun';
+import { serve } from 'bun';
 
 import { createContext } from './context.js';
 
@@ -9,8 +10,6 @@ import { runSteps } from './steps.js';
 import type { BakeryOptions, Context, Step } from './types.js';
 
 class Bakery extends EventTarget {
-  #serve: ReturnType<typeof serve>;
-
   #steps: Step[] = [];
 
   constructor(options: BakeryOptions = {}) {
@@ -18,7 +17,7 @@ class Bakery extends EventTarget {
 
     const bakery = this;
 
-    this.#serve = serve({
+    serve({
       ...options,
       async fetch(req: Request): Promise<Response> {
         let context: Context | undefined;
@@ -33,7 +32,7 @@ class Bakery extends EventTarget {
           });
         }
       },
-    });
+    } as Serve.Options<undefined, never>);
 
     this.add = this.addSteps.bind(this);
   }

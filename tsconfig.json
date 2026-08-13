@@ -1,21 +1,41 @@
 {
   "compilerOptions": {
-    "composite": true,
-    "declaration": true,
-    "declarationMap": true,
-    "esModuleInterop": true,
-    "module": "ESNext",
-    "moduleResolution": "node",
-    "target": "ES2022",
-    "types": ["bun-types"],
+    /* Language and Environment */
+    "target": "ESNext",
+    "lib": ["ESNext"],
     "useDefineForClassFields": true,
-    "baseUrl": ".",
+
+    /* Modules */
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "esModuleInterop": true,
+    "forceConsistentCasingInFileNames": true,
+    "resolveJsonModule": true,
+
+    /* JavaScript Support */
+    "allowJs": true,
+
+    /* Type Checking */
+    "strict": true,
+    "isolatedModules": true,
+    "noImplicitReturns": true,
+    "noFallthroughCasesInSwitch": true,
+
+    /* Emit */
+    "noEmit": true,
+
+    /* Interop Constraints */
+    "skipLibCheck": true,
+
+    /* Projects */
     "paths": {
-      "#lib": ["lib"],
-      "#lib/*": ["lib/*"],
-      "#modules": ["modules"],
-      "#modules/*": ["modules/*"]
-    }
+      "#lib": ["./lib"],
+      "#lib/*": ["./lib/*"],
+      "#modules": ["./modules"],
+      "#modules/*": ["./modules/*"]
+    },
+    "types": ["bun-types", "vitest/globals"]
   },
-  "references": []
+  "include": ["index.ts", "index.d.ts", "lib/**/*", "modules/**/*", "tests/**/*"],
+  "exclude": ["node_modules", "coverage"]
 }

@@ -1,13 +1,12 @@
-import glob from 'fast-glob';
 import Path from 'node:path';
-
-import validateArgument from './validateArgument.js';
+import glob from 'fast-glob';
+import type { Context, Step } from '#lib/types';
 
 import Node from './Node.js';
 import Route from './Route.js';
+import validateArgument from './validateArgument.js';
 
-import { type Step } from '#lib/types';
-
+// biome-ignore lint/suspicious/noUnsafeDeclarationMerging: factory methods (GET/POST/...) are assigned onto Router.prototype below, not by the class body
 class Router {
   #prefix;
 
@@ -109,11 +108,11 @@ class Router {
     });
   }
 
-  readonly prefix: string;
-  readonly currentNode: Node;
-  readonly routeTree: Node;
-  readonly methodSteps: Record<string, ReadonlyArray<Step>>;
-  readonly statusSteps: Record<number, ReadonlyArray<Step>>;
+  readonly prefix!: string;
+  readonly currentNode!: Node;
+  readonly routeTree!: Node;
+  readonly methodSteps!: Record<string, ReadonlyArray<Step>>;
+  readonly statusSteps!: Record<number, ReadonlyArray<Step>>;
 
   addGlobalSteps(...steps: Step[]): Router {
     this.#routeTree.addSteps(...steps);
@@ -144,7 +143,7 @@ class Router {
       if (typeof status !== 'number' || status < 100 || status > 599) {
         throw new Error();
       }
-    } catch (error) {
+    } catch (_error) {
       throw new TypeError(
         'argument status must be a number or a string of number between 100 and 599',
       );
@@ -239,7 +238,7 @@ class Router {
 
       return this;
     } catch (error) {
-      console.error(`globMerge error: ${error.message}`);
+      console.error(`globMerge error: ${error instanceof Error ? error.message : error}`);
       throw error;
     }
   }
@@ -247,26 +246,38 @@ class Router {
   routing() {
     const { routeTree, methodSteps } = this;
 
-    return async function routing() {
+    interface StackEntry {
+      index: number;
+      node: Node;
+      steps: ReadonlyArray<Step>;
+      params: Record<string, string>;
+    }
+
+    return async function routing(this: Context) {
       try {
         const { method, path } = this.request;
 
         const segments = path.split('/').filter(Boolean);
 
-        const stack = [{ index: -1, node: routeTree, steps: routeTree.steps, params: {} }];
+        const stack: StackEntry[] = [
+          { index: -1, node: routeTree, steps: routeTree.steps, params: {} },
+        ];
 
-        let matchedNode, matchedRoute, matchedSteps, matchedParams;
+        let matchedNode: Node | undefined;
+        let matchedRoute: Route | undefined;
+        let matchedSteps: Step[] | undefined;
+        let matchedParams: Record<string, string> | undefined;
 
         while (stack.length) {
           const current = stack.pop();
           if (current?.node === undefined) continue;
           const { index, node, steps, params } = current;
 
-          let newIndex = index + 1;
+          const newIndex = index + 1;
 
           if (newIndex === segments.length) {
             matchedNode = node;
-            matchedRoute = node.routes[method] || node.routes['ALL'];
+            matchedRoute = node.routes[method] || node.routes.ALL;
             if (matchedRoute) {
               matchedSteps = steps.concat(methodSteps[method] || [], matchedRoute.steps);
               matchedParams = params;
@@ -332,11 +343,11 @@ class Router {
 
         this.request.params = Object.freeze(matchedParams);
 
-        this.steps.after(...matchedSteps);
+        this.steps.after(...(matchedSteps as Step[]));
 
         return this.steps.next();
       } catch (error) {
-        console.error(`routing error: ${error.message}`);
+        console.error(`routing error: ${error instanceof Error ? error.message : error}`);
         throw error;
       }
     };
@@ -378,10 +389,7 @@ class Router {
         ? result
         : (() => {
             const methods = ['DELETE', 'PATCH', 'PUT', 'GET', 'POST'];
-            return (
-              methods.findIndex((method) => method === b.route.method) -
-              methods.findIndex((method) => method === a.route.method)
-            );
+            return methods.indexOf(b.route.method) - methods.indexOf(a.route.method);
           })();
     });
 
@@ -390,17 +398,37 @@ class Router {
       : Object.fromEntries(routes.map(({ route }) => [route.path, route]));
   }
 
-  toString(replacer, space) {
+  toString(replacer?: Parameters<typeof JSON.stringify>[1], space?: number) {
     return JSON.stringify(this, replacer, space);
   }
 }
 
+type FactoryMethod = (path: string, ...steps: Step[]) => Router;
+
+interface Router {
+  ALL: FactoryMethod;
+  all: FactoryMethod;
+  GET: FactoryMethod;
+  get: FactoryMethod;
+  POST: FactoryMethod;
+  post: FactoryMethod;
+  PUT: FactoryMethod;
+  put: FactoryMethod;
+  PATCH: FactoryMethod;
+  patch: FactoryMethod;
+  DELETE: FactoryMethod;
+  delete: FactoryMethod;
+}
+
 const factoryMethods = ['ALL', 'GET', 'POST', 'PUT', 'PATCH', 'DELETE'];
 
+const routerPrototype = Router.prototype as unknown as Record<string, FactoryMethod>;
+
 factoryMethods.forEach((method) => {
-  Router.prototype[method] = Router.prototype[method.toLowerCase()] = function factoryMethod(
-    path,
-    ...steps
+  routerPrototype[method] = routerPrototype[method.toLowerCase()] = function factoryMethod(
+    this: Router,
+    path: string,
+    ...steps: Step[]
   ) {
     validateArgument.all({ path, steps });
     this.route(`${method}:${path}`, ...steps);

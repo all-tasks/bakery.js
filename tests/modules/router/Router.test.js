@@ -1,6 +1,4 @@
-/* eslint-disable no-new */
-
-import { describe, test, expect, vi } from 'vitest';
+import { describe, expect, test, vi } from 'vitest';
 
 import { Router } from '#modules/router';
 

@@ -48,7 +48,8 @@ await fetch(`${host}/api/users?role=admin`)
   .then((res) => {
     console.debug(res);
     return res.text();
-  }).then((res) => {
+  })
+  .then((res) => {
     if (res) console.debug({ res });
   });
 

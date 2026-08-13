@@ -1,22 +1,23 @@
 import type { ServeOptions } from 'bun';
 
-import { URL, URLSearchParams } from 'url';
+import type { Route } from '#modules/router';
 
-import type { Req, BodyType } from './request';
-import { Res } from './response';
+import type { BodyType, Req } from './request';
+import type { Res } from './response';
 
-export type { Req, BodyType, Res };
+export type { BodyType, Req, Res };
 
 export interface Cookies {
   [key: string]: string;
 }
 
-export interface BakeryOptions extends Partial<ServeOptions> {}
+export type BakeryOptions = Partial<ServeOptions>;
 
 export interface Context {
   req: Request;
   request: Req;
   response: Res;
+  route?: Route;
   steps: {
     readonly length: number;
     readonly value: Step[];
@@ -34,4 +35,4 @@ export interface Context {
 
 export type Step = (context: Context) => Promise<void> | void;
 
-export interface ErrorHandler {}
+export type ErrorHandler = Record<string, never>;

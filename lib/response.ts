@@ -1,10 +1,21 @@
+import { stringifySetCookie } from 'cookie';
 import statuses from 'statuses';
 
-import cookie from 'cookie';
+interface CookieOptions {
+  domain?: string;
+  expires?: Date;
+  httpOnly?: boolean;
+  maxAge?: number;
+  path?: string;
+  sameSite?: 'strict' | 'lax' | 'none';
+  secure?: boolean;
+}
 
 interface ResCookie {
-  set: (key: string, value: string, options) => void;
-  append: (key: string, value: string, options) => void;
+  get: (key: string) => string | string[] | undefined;
+  set: (key: string, value: string, options?: CookieOptions) => void;
+  append: (key: string, value: string, options?: CookieOptions) => void;
+  // biome-ignore lint/suspicious/noExplicitAny: Index signature requires any for dynamic cookie access
   [key: string]: any;
 }
 
@@ -24,19 +35,24 @@ export interface ResProps {
   cookies: string[];
 
   // body related
+  // biome-ignore lint/suspicious/noExplicitAny: Body can be any type
   body: any;
   bodyString: string;
 }
 
 export type Res = (() => Response) & ResProps;
 
-const aliases = {
+const aliases: Record<string, string> = {
   statusText: 'message',
 };
 
-const validateArgument = {
+interface Validators {
+  [key: string]: (value: unknown) => void;
+}
+
+const validateArgument: Validators = {
   status(value) {
-    if (!Number.isInteger(value) || value < 100 || value > 599) {
+    if (!Number.isInteger(value) || (value as number) < 100 || (value as number) > 599) {
       throw new Error('invalid status code');
     }
   },
@@ -48,6 +64,7 @@ const validateArgument = {
   headers(value) {
     if (
       typeof value !== 'object' ||
+      value === null ||
       Object.values(value).some((v) => !['number', 'string'].includes(typeof v))
     ) {
       throw new Error('invalid headers');
@@ -59,13 +76,17 @@ const validateArgument = {
     }
   },
   all(value) {
-    Object.entries(value).forEach(([key, val]) =>
-      this[key] ? this[key](val) : console.warn(`${key} validator not found`),
-    );
+    Object.entries(value as Record<string, unknown>).forEach(([key, val]) => {
+      if (validateArgument[key]) {
+        validateArgument[key](val);
+      } else {
+        console.warn(`${key} validator not found`);
+      }
+    });
   },
 };
 
-function checkBodyType(value) {
+function checkBodyType(value: unknown) {
   return typeof value === 'object'
     ? ['[object Array]', '[object Object]'].includes(Object.prototype.toString.call(value))
       ? 'application/json'
@@ -81,14 +102,14 @@ function checkBodyType(value) {
               : undefined
     : typeof value === 'string' && /<html|<!DOCTYPE HTML/i.test(value)
       ? 'text/html'
-      : /^\s*<\?xml/.test(value)
+      : typeof value === 'string' && /^\s*<\?xml/.test(value)
         ? 'application/xml'
         : ['boolean', 'number', 'string'].includes(typeof value)
           ? 'text/plain'
           : undefined;
 }
 
-function getCookiesValue(cookies, key) {
+function getCookiesValue(cookies: string[], key: string) {
   const cookieValue = cookies.map((c) => c.split(';')[0].split('=')).filter((c) => c[0] === key);
   return cookieValue.length === 0
     ? undefined
@@ -108,6 +129,7 @@ function createResponse({
   message?: string;
   headers?: Headers | Record<string, string>;
   type?: string;
+  // biome-ignore lint/suspicious/noExplicitAny: Body can be any type
   body?: any;
 } = {}): Res {
   validateArgument.all({
@@ -123,12 +145,15 @@ function createResponse({
     headers.set('Content-Type', type);
   }
 
-  let headerProxy;
-  let cookieProxy;
+  let headerProxy: unknown;
+  let cookieProxy: unknown;
 
   return new Proxy(() => {}, {
+    // biome-ignore lint/suspicious/noExplicitAny: Proxy target requires any for dynamic property access
     get(target: any, property) {
-      property = aliases[property] || property;
+      if (typeof property === 'string') {
+        property = aliases[property] || property;
+      }
 
       switch (property) {
         case 'status': {
@@ -169,25 +194,34 @@ function createResponse({
 
                 switch (key) {
                   case 'get': {
-                    return (k) => getCookiesValue(cookies, k);
+                    return (k: string) => getCookiesValue(cookies, k);
                   }
                   case 'set': {
-                    return (k, v, o) => {
-                      (target.headers ??= headers).set('Set-Cookie', cookie.serialize(k, v, o));
+                    return (k: string, v: string, o?: CookieOptions) => {
+                      (target.headers ??= headers).set(
+                        'Set-Cookie',
+                        stringifySetCookie({ name: k, value: v, ...o }),
+                      );
                     };
                   }
                   case 'append': {
-                    return (k, v, o) => {
-                      (target.headers ??= headers).append('Set-Cookie', cookie.serialize(k, v, o));
+                    return (k: string, v: string, o?: CookieOptions) => {
+                      (target.headers ??= headers).append(
+                        'Set-Cookie',
+                        stringifySetCookie({ name: k, value: v, ...o }),
+                      );
                     };
                   }
                   default: {
-                    return getCookiesValue(cookies, key);
+                    return getCookiesValue(cookies, key as string);
                   }
                 }
               },
-              set(_, key: string, value) {
-                (target.headers ??= headers).append('Set-Cookie', cookie.serialize(key, value));
+              set(_, key: string, value: string) {
+                (target.headers ??= headers).append(
+                  'Set-Cookie',
+                  stringifySetCookie({ name: key, value }),
+                );
                 return true;
               },
             },
@@ -209,7 +243,9 @@ function createResponse({
     },
 
     set(target, property, value) {
-      property = aliases[property] || property;
+      if (typeof property === 'string') {
+        property = aliases[property] || property;
+      }
 
       switch (property) {
         case 'status': {
@@ -269,6 +305,7 @@ function createResponse({
       return value;
     },
 
+    // biome-ignore lint/suspicious/noExplicitAny: Proxy target requires any for dynamic property access
     apply(target: any): Response {
       return new Response(target.body, {
         status: target.status || status,

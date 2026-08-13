@@ -37,7 +37,7 @@ bakery.addSteps(
         const message = await this.request.body();
 
         clients.forEach((receiver) => {
-          receiver.enqueue(`data: ${JSON.stringify({ time: new Date().getTime(), message, session })}\n\n`);
+          receiver.enqueue(`data: ${JSON.stringify({ time: Date.now(), message, session })}\n\n`);
         });
         this.response.status = 204;
         return;
@@ -66,17 +66,19 @@ bakery.addSteps(
       start: (controller) => {
         clients.set(this.session.id, controller);
 
-        controller.enqueue(`data: ${JSON.stringify({
-          time: new Date().getTime(),
-          message: 'Welcome to bakery.js!',
-        })}\n\n`);
+        controller.enqueue(
+          `data: ${JSON.stringify({
+            time: Date.now(),
+            message: 'Welcome to bakery.js!',
+          })}\n\n`,
+        );
 
         const sendEvent = (data) => {
           controller.enqueue(`data: ${JSON.stringify(data)}\n\n`);
         };
 
         interval = setInterval(() => {
-          sendEvent({ time: new Date().getTime() });
+          sendEvent({ time: Date.now() });
         }, 1000);
       },
       cancel: () => {

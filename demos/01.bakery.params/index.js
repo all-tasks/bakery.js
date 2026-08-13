@@ -42,8 +42,9 @@ bakery.addSteps(
 const host = `http://localhost:${port}`;
 
 await fetch(`${host}/api/users?role=admin`)
-  .then((res) => res.json()).then((res) => {
-    if (res)console.debug({ res });
+  .then((res) => res.json())
+  .then((res) => {
+    if (res) console.debug({ res });
   });
 
 await fetch(`${host}/api/users`, {
@@ -55,6 +56,8 @@ await fetch(`${host}/api/users`, {
     name: 'lane',
     role: 'admin',
   }),
-}).then((res) => res.json()).then((res) => {
-  if (res)console.debug({ res });
-});
+})
+  .then((res) => res.json())
+  .then((res) => {
+    if (res) console.debug({ res });
+  });

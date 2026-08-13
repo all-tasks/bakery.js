@@ -1,4 +1,4 @@
-import cookie from 'cookie';
+import { parseCookie } from 'cookie';
 
 export type BodyType = 'arrayBuffer' | 'blob' | 'formData' | 'json' | 'text';
 
@@ -31,13 +31,15 @@ export interface Req {
   readonly cookies: Record<string, string>; // alias for cookie
 
   // body processing
+  // biome-ignore lint/suspicious/noExplicitAny: Generic type defaults to any for flexibility
   body: <T = any>(type?: BodyType) => Promise<T | undefined>;
 
   // custom attributes
+  // biome-ignore lint/suspicious/noExplicitAny: Index signature requires any for custom attributes
   [key: string]: any;
 }
 
-const aliases = {
+const aliases: Record<string, string> = {
   path: 'pathname',
   cookies: 'cookie',
 };
@@ -62,7 +64,7 @@ interface Query {
 }
 
 function getQuery(searchParams: URLSearchParams): Query {
-  const query = {};
+  const query: Query = {};
 
   for (const [key, value] of searchParams.entries()) {
     if (query[key] === undefined) {
@@ -75,7 +77,7 @@ function getQuery(searchParams: URLSearchParams): Query {
   return query;
 }
 
-function checkBodyType(type) {
+function checkBodyType(type: string): BodyType {
   return type.includes('json')
     ? 'json'
     : type.includes('text') || type.includes('xml')
@@ -89,6 +91,7 @@ function createRequest(req: Request): Req {
   return new Proxy(
     {},
     {
+      // biome-ignore lint/suspicious/noExplicitAny: Proxy target requires any for dynamic property access
       get(target: any, property: string) {
         property = aliases[property] || property;
 
@@ -110,7 +113,7 @@ function createRequest(req: Request): Req {
             return (target.type ??= req.headers.get('content-type'));
           }
           case 'cookie': {
-            return (target.cookie ??= cookie.parse(req.headers.get('cookie') || '') || {});
+            return (target.cookie ??= parseCookie(req.headers.get('cookie') || '') || {});
           }
           case 'body': {
             return async (
@@ -132,7 +135,7 @@ function createRequest(req: Request): Req {
             };
           }
           default: {
-            return target[property] || req[property];
+            return target[property] || (req as unknown as Record<string, unknown>)[property];
           }
         }
       },
