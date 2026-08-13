@@ -132,3 +132,4 @@ dist
 .DS_Store
 
 **.local
+._.DS_Store
