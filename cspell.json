@@ -12,5 +12,17 @@
     "*.tsbuildinfo",
     ".codebase-memory/**"
   ],
-  "words": ["mattpocock", "actioned", "Zhao", "macaron", "wiseinfo", "airbnb", "vitest", "biomejs"]
+  "words": [
+    "mattpocock",
+    "actioned",
+    "Zhao",
+    "macaron",
+    "wiseinfo",
+    "airbnb",
+    "vitest",
+    "biomejs",
+    "typebox",
+    "standardschema",
+    "unvalidated"
+  ]
 }
