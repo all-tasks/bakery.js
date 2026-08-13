@@ -403,7 +403,7 @@ class Router {
   }
 }
 
-type FactoryMethod = (path: string, ...steps: Step[]) => Router;
+type FactoryMethod = (path: string, ...steps: Step[]) => Route;
 
 interface Router {
   ALL: FactoryMethod;
@@ -431,8 +431,7 @@ factoryMethods.forEach((method) => {
     ...steps: Step[]
   ) {
     validateArgument.all({ path, steps });
-    this.route(`${method}:${path}`, ...steps);
-    return this;
+    return this.route(`${method}:${path}`, ...steps);
   };
 });
 

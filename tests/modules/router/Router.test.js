@@ -1,6 +1,6 @@
 import { describe, expect, test, vi } from 'vitest';
 
-import { Router } from '#modules/router';
+import { Route, Router } from '#modules/router';
 
 describe('module "router" - class "Router"', async () => {
   test('validate arguments', async () => {
@@ -260,5 +260,17 @@ describe('module "router" - class "Router"', async () => {
     const router = new Router({ prefix: '/api' });
     router.get('/users', () => {});
     router.post('/users', () => {});
+  });
+  test('factory methods return the created "Route" instance', async () => {
+    const router = new Router({ prefix: '/api' });
+
+    const route = router.GET('/users', () => {});
+
+    expect(route).toBeInstanceOf(Route);
+    expect(route.method).toBe('GET');
+    expect(route.path).toBe('GET:/api/users');
+
+    route.updateMeta({ auth: 'required' });
+    expect(route.meta).toEqual({ auth: 'required' });
   });
 });
