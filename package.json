@@ -22,7 +22,7 @@
   },
   "scripts": {
     "test": "vitest --run --coverage",
-    "test:all": "bun run test && bun test tests/modules/data tests/modules/permission tests/architecture",
+    "test:all": "bun run test && bun test tests/modules/data tests/modules/data-next tests/modules/permission tests/architecture",
     "test:watch": "vitest --watch --coverage",
     "typecheck": "tsc --noEmit",
     "biome": "biome check --write .",

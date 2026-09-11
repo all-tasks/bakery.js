@@ -23,6 +23,41 @@ type DataErrorCode =
   | 'schema_drift'
   | 'unsupported';
 
+/** Exhaustive per-code classification, keyed by a `Record<DataErrorCode, ...>` so adding a new
+ *  `DataErrorCode` without updating this map is a compile error rather than a silent gap - see
+ *  modules/permission/errors.ts's `RETRYABLE_CODES`, which is a *different*, narrower retry policy
+ *  (bounded retry for optimistic-lock/unique-index races) and must not be confused with this one. */
+const DATA_ERROR_CODE_CLASSIFICATION: Readonly<Record<DataErrorCode, 'retry' | 'needs_fix'>> =
+  Object.freeze({
+    busy: 'retry',
+    not_connected: 'needs_fix',
+    invalid_data: 'needs_fix',
+    not_found: 'needs_fix',
+    conflict: 'needs_fix',
+    unique_violation: 'needs_fix',
+    schema_drift: 'needs_fix',
+    unsupported: 'needs_fix',
+  });
+
+/** Classifies a code as `'retry'` (the same operation may simply be retried unchanged - nothing is
+ *  wrong with the request or the stored data) or `'needs_fix'` (the request, the declaration, or
+ *  the stored data must change before a retry can succeed). */
+function classifyDataErrorCode(code: DataErrorCode): 'retry' | 'needs_fix' {
+  return DATA_ERROR_CODE_CLASSIFICATION[code];
+}
+
+function isDataErrorCode(value: string): value is DataErrorCode {
+  return value in DATA_ERROR_CODE_CLASSIFICATION;
+}
+
+/** Derived from `DATA_ERROR_CODE_CLASSIFICATION`, never hand-maintained, so it can never again
+ *  omit `busy` the way modules/permission's `RETRYABLE_CODES` once did. */
+const RETRYABLE_DATA_ERROR_CODES: ReadonlySet<DataErrorCode> = new Set(
+  Object.keys(DATA_ERROR_CODE_CLASSIFICATION)
+    .filter(isDataErrorCode)
+    .filter((code) => DATA_ERROR_CODE_CLASSIFICATION[code] === 'retry'),
+);
+
 interface DataErrorOptions {
   cause?: unknown;
 }
@@ -50,4 +85,4 @@ class DataError extends Error {
 export default DataError;
 
 export type { DataErrorCode, DataErrorOptions };
-export { DataError };
+export { classifyDataErrorCode, DataError, RETRYABLE_DATA_ERROR_CODES };
