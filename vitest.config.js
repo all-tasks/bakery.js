@@ -18,6 +18,9 @@ export default defineConfig({
       ...configDefaults.exclude,
       '.local/**',
       'tests/modules/data/**',
+      // Same story as `tests/modules/data/**` above: `tests/modules/data-next/**` also imports
+      // `bun:test` and runs under `bun test`, not vitest.
+      'tests/modules/data-next/**',
       'tests/modules/permission/**',
       // `tests/architecture/**` is the same story: structural assertions over the source tree,
       // written against `bun:test`'s API. `bun run test` cannot import it, so it runs from
@@ -37,6 +40,7 @@ export default defineConfig({
         'demos/**',
         'tests/**/*.fixture.js',
         'tests/modules/data/**',
+        'tests/modules/data-next/**',
         // Permission dogfoods sqlite through `bun:test`, which Vitest cannot import.
         'tests/modules/permission/**',
         'tests/architecture/**',
