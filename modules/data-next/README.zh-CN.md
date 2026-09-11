@@ -1,0 +1,94 @@
+# Data 模块
+
+> **状态：** 增量实现中。本 README 只描述当前真实已实现的内容。当前增量的报告见
+> `docs.local/V0911-data-next-inc2-implementation.md`；更早的报告记录了它之前的增量。
+
+`modules/data-next` 给应用提供一个 `Data` 实例：一个已配置的后端资源（目前是 SQLite；
+PostgreSQL 与 MongoDB 已声明但尚未实现），拥有显式、可 await 的 `open()`/`close()` 生命周期、
+同步的 model 声明，以及受管理 native + raw driver 逃生口。构造过程不做任何 I/O —— 只有
+`open()` 会。
+
+## 设计目标
+
+- **一个 `Data` 实例 = 一个后端资源**，不是连接注册表。
+- **显式生命周期**。没有自动或惰性连接；`open()`/`close()` 是进出的唯一途径。
+- **可移植的 model 契约**。声明在各后端间保持一致的写法；让契约在具体 driver 上成立是每个
+  adapter 自己的职责。
+- **受管理 native + 最终 raw 逃生口**，用于可移植契约无法表达的场景。
+- **adapter 按垂直切分**。每个后端自己拥有 driver、schema inspection 与 codec；在真正出现第二个
+  relational adapter 之前，不预先搭建"通用 SQL"共享层。
+
+## 当前状态
+
+已可用：
+
+- `new Data(config)` —— 同步，零 I/O。SQLite 的 `config` 形如 `{ name, dialect: 'sqlite', file? }`
+  （`file` 省略时默认为 `:memory:`）；`postgres`/`mongo` 的形状会在构造时做结构校验（校验通过，
+  但使用会抛错 —— 见下文）。
+- `await data.open({ closeWith? })` —— 建立后端 session。`closeWith` 接受任何拥有
+  `addEventListener('close', ...)`/`removeEventListener('close', ...)` 的对象（真实的 `Bakery`
+  实例今天就满足这个条件，因为它继承自 `EventTarget`，尽管 Bakery 目前还不会派发 `'close'`
+  事件）。
+- `await data.close()` —— 幂等，且是终态：已关闭的 `Data` 实例无法重新打开。
+- `data.model(name, definition)` —— 同步、零 I/O，可在 `open()` 前后调用。同一个 `Data` 实例上
+  一个 model 名只能声明一次；重复声明（即使内容完全相同）也会同步报错。**尚不会**返回可用的
+  model 对象 —— 见下文。
+- `data.native` / `data.raw` —— 只有 `open()` 之后才可用；在 open 之前、close 之后，或
+  open/close 正在进行中访问会抛出 `DataError('not_connected')`。对 SQLite 而言，`data.raw` 是
+  `bun:sqlite` 的 `Database` 实例；`data.native.query/run/transaction` 已存在（形状已固定），
+  但目前会以 `DataError('unsupported')` 拒绝 —— 尚未实现真正的查询执行。
+
+尚未实现：
+
+- 带 CRUD 的公开 `Model` 对象（`create`/`findById`/`findOne`/`findMany`/`updateById`/
+  `deleteById`）。目前 `model()` 只注册声明。
+- 任何后端的 schema 创建/校验、读、写与事务（包括 SQLite —— `native.query/run/transaction`
+  目前是占位）。
+- PostgreSQL 与 MongoDB 的 session。它们的配置形状能通过校验，但 `open()` 会抛出
+  `DataError('unsupported')`。
+- request-context 注入（`data.context()`/`context.data`）。
+
+## 使用方法
+
+```ts
+import Data, { DataError } from '#modules/data-next';
+
+const data = new Data({ name: 'demo', dialect: 'sqlite', file: ':memory:' });
+
+// model() 是同步的，open() 之前就能调用 —— 不会碰任何 driver。
+data.model('post', {
+  fields: { title: 'string', published: 'boolean' },
+});
+
+// open() 之前访问 native/raw 会抛出 DataError('not_connected')。
+try {
+  data.native;
+} catch (error) {
+  console.log(error instanceof DataError, error.code); // true 'not_connected'
+}
+
+const bakery = new EventTarget(); // 代替真实 Bakery 实例
+await data.open({ closeWith: bakery });
+
+data.raw; // bun:sqlite 的 Database 实例
+await data.native.query('SELECT 1'); // 拒绝：DataError('unsupported') —— 尚未实现
+
+await data.close(); // 幂等
+await data.close(); // 空操作
+```
+
+这正是 `demos/18.data-next/index.js` 里的完整流程 —— 可以直接运行：
+
+```bash
+bun demos/18.data-next/index.js
+```
+
+### 错误语义
+
+- 在 `open()` 之前、`close()` 之后，或 `open()`/`close()` 正在进行中调用 `data.native`/
+  `data.raw`，会抛出 `code: 'not_connected'` 的 `DataError`。
+- 第二次调用 `open()`（从"刚构造"以外的任何状态调用）会抛出一个普通 `Error`，而不是
+  `DataError` —— 这是调用方驱动生命周期的时序错误，不是因缺少连接而失败的操作。
+- `close()` 不会因为被多次调用而报错；即使从未调用过 `open()`，也可以安全地防御性调用它
+  （例如放在 `finally` 块里）。
+- 重复声明同一个 model 名会从 `data.model()` 本身同步抛出 `TypeError`。

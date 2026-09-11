@@ -1,0 +1,99 @@
+# Data module
+
+> **Status**: incremental implementation. This README describes only what is actually implemented
+> today. See `docs.local/V0911-data-next-inc2-implementation.md` for the current increment's
+> report; earlier reports cover what came before it.
+
+`modules/data-next` gives an application a `Data` instance: one configured backend resource
+(SQLite today; PostgreSQL and MongoDB are declared but not yet implemented) with an explicit,
+awaitable `open()`/`close()` lifecycle, synchronous model declarations, and a managed-native +
+raw-driver escape hatch. Construction never performs I/O - only `open()` does.
+
+## Design goals
+
+- **One `Data` instance = one backend resource.** Not a registry of connections.
+- **Explicit lifecycle.** No automatic or lazy connection; `open()`/`close()` are the only ways in
+  and out.
+- **A portable model contract.** Declarations look the same across backends; each adapter is
+  responsible for making that contract real on its own driver.
+- **Managed native + a final raw escape hatch**, for when the portable contract cannot express
+  what you need.
+- **Adapters are vertical slices.** Each backend owns its driver, schema inspection, and codec; no
+  shared "generic SQL" layer is built ahead of a second relational adapter actually needing one.
+
+## Current status
+
+Available now:
+
+- `new Data(config)` - synchronous, zero I/O. `config` is `{ name, dialect: 'sqlite', file? }` for
+  SQLite (`file` defaults to `:memory:`), or the structurally-validated `postgres`/`mongo` shapes
+  (accepted at construction time; using them throws - see below).
+- `await data.open({ closeWith? })` - establishes the backend session. `closeWith` accepts any
+  object with `addEventListener('close', ...)`/`removeEventListener('close', ...)` (a real
+  `Bakery` instance qualifies today, since it extends `EventTarget`, even though nothing in Bakery
+  dispatches a `'close'` event yet).
+- `await data.close()` - idempotent, and terminal: a closed `Data` instance cannot be reopened.
+- `data.model(name, definition)` - synchronous, zero I/O, callable before or after `open()`. A
+  model name may be declared once per `Data` instance; a duplicate (even identical) declaration
+  throws synchronously. Does **not** yet return a usable model object - see below.
+- `data.native` / `data.raw` - available only after `open()`; throw `DataError('not_connected')`
+  before open, after close, or during open/close in progress. For SQLite, `data.raw` is the
+  `bun:sqlite` `Database` instance; `data.native.query/run/transaction` exist (so the shape is
+  fixed) but currently reject with `DataError('unsupported')` - no query execution is implemented
+  yet.
+
+Not implemented yet:
+
+- A public `Model` object with CRUD (`create`/`findById`/`findOne`/`findMany`/`updateById`/
+  `deleteById`). `model()` only registers the declaration today.
+- Schema creation/verification, reads, writes, and transactions for any backend (including
+  SQLite - `native.query/run/transaction` are stubs).
+- PostgreSQL and MongoDB sessions. Their config shapes validate, but `open()` throws
+  `DataError('unsupported')`.
+- Request-context injection (`data.context()`/`context.data`).
+
+## Usage
+
+```ts
+import Data, { DataError } from '#modules/data-next';
+
+const data = new Data({ name: 'demo', dialect: 'sqlite', file: ':memory:' });
+
+// model() is synchronous and works before open() - no driver is touched.
+data.model('post', {
+  fields: { title: 'string', published: 'boolean' },
+});
+
+// native/raw throw DataError('not_connected') before open().
+try {
+  data.native;
+} catch (error) {
+  console.log(error instanceof DataError, error.code); // true 'not_connected'
+}
+
+const bakery = new EventTarget(); // stand-in for a real Bakery instance
+await data.open({ closeWith: bakery });
+
+data.raw; // the bun:sqlite Database instance
+await data.native.query('SELECT 1'); // rejects: DataError('unsupported') - not implemented yet
+
+await data.close(); // idempotent
+await data.close(); // no-op
+```
+
+This is exactly the walkthrough in `demos/18.data-next/index.js` - run it directly:
+
+```bash
+bun demos/18.data-next/index.js
+```
+
+### Error semantics
+
+- Calling `data.native`/`data.raw` before `open()`, after `close()`, or while an `open()`/`close()`
+  call is in flight throws `DataError` with `code: 'not_connected'`.
+- Calling `open()` a second time (from any state other than freshly constructed) throws a plain
+  `Error`, not `DataError` - it is a sequencing mistake in how the caller drives the lifecycle, not
+  an operation that failed for lack of a connection.
+- `close()` never throws for being called more than once; it is safe to call defensively (e.g. in a
+  `finally` block) even if `open()` was never called.
+- Declaring a duplicate model name throws `TypeError` synchronously, from `data.model()` itself.

@@ -81,15 +81,100 @@ interface SchemaReport {
   readonly warnings: readonly string[];
 }
 
+// ---------------------------------------------------------------------------------------------
+// Managed native shapes (internal architecture draft, §Internal Interfaces / §Backend
+// Responsibilities). One `BackendSession` exposes exactly one of these, selected by `kind` - a
+// consumer discriminates on `session.kind` before touching `session.native`. Method bodies are a
+// later increment's concern (see adapters/sqlite/open.ts for INC-2's stub implementations); only
+// the call shape is fixed here so every adapter targets the same contract from day one.
+// ---------------------------------------------------------------------------------------------
+
+interface SqlNative {
+  query(sql: string, params?: readonly unknown[]): Promise<readonly PortableRow[]>;
+  run(sql: string, params?: readonly unknown[]): Promise<void>;
+  transaction<T>(fn: (tx: SqlNative) => Promise<T>): Promise<T>;
+}
+
+interface MongoNative {
+  collection(name: string): unknown;
+  command(command: Readonly<Record<string, unknown>>): Promise<unknown>;
+}
+
+// ---------------------------------------------------------------------------------------------
+// BackendSession / ModelStore (internal architecture draft, §Internal Interfaces). A session is
+// installed by `internal/lifecycle.ts` only after `Data#open()` succeeds, and released on close -
+// see that file's header for the state machine this seam is gated behind.
+// ---------------------------------------------------------------------------------------------
+
+/** One live connection/client to a backend, installed after a successful `open()` and released on
+ *  `close()`. `bindModel()` is how a `Model` (a later increment) obtains its `ModelStore` on first
+ *  use - nothing about declaring a model requires a session (see internal/declaration.ts). */
+interface BackendSession {
+  readonly kind: 'sqlite' | 'postgres' | 'mongo';
+  readonly native: SqlNative | MongoNative;
+  readonly raw: unknown;
+  bindModel(definition: NormalizedModelDefinition): ModelStore;
+  close(): Promise<void>;
+}
+
+/** The one shared backend seam: a persistence capability bound to a single model on a single
+ *  session. Composed internally from `SchemaPort` + `ReadPort` + `WritePort` - adapters may keep
+ *  that split as their own internal organization, but `ModelStore` is what `Model` (a later
+ *  increment) actually calls. Not a public extension API. */
+interface ModelStore {
+  prepare(): Promise<SchemaReport>;
+  insert(row: PortableRow): Promise<PortableRow>;
+  find(query: unknown): Promise<readonly PortableRow[]>;
+  count(where: unknown): Promise<number>;
+  exists(where: unknown): Promise<boolean>;
+  updateById(command: UpdateCommand): Promise<UpdateOutcome>;
+  removeById(id: string): Promise<boolean>;
+}
+
+interface SchemaPort {
+  ensure(definition: NormalizedModelDefinition): Promise<SchemaReport>;
+}
+
+interface ReadPort {
+  find(query: unknown): Promise<readonly PortableRow[]>;
+  count(where: unknown): Promise<number>;
+  exists(where: unknown): Promise<boolean>;
+}
+
+interface WritePort {
+  insert(row: PortableRow): Promise<PortableRow>;
+  updateById(command: UpdateCommand): Promise<UpdateOutcome>;
+  removeById(id: string): Promise<boolean>;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Observer (placeholder) - the external API design's "Observable metadata identifies resources
+// and operations without recording raw business values" principle. Not implemented or wired to
+// anything in this increment; the shape exists so a later increment has a stable type to target
+// instead of inventing an event catalog under time pressure.
+// ---------------------------------------------------------------------------------------------
+
+interface Observer {
+  observe(event: Readonly<Record<string, unknown>>): void;
+}
+
 export type {
+  BackendSession,
   FieldMeta,
   JsonValue,
+  ModelStore,
+  MongoNative,
   NormalizedModelDefinition,
+  Observer,
   PortableRow,
   PortableScalar,
   PortableUserPatch,
   PortableValue,
+  ReadPort,
+  SchemaPort,
   SchemaReport,
+  SqlNative,
   UpdateCommand,
   UpdateOutcome,
+  WritePort,
 };
