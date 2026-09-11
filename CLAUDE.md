@@ -10,26 +10,34 @@ bakery.js is a RESTful API framework built on Bun, following "Convention Over Co
 
 ```bash
 # Tests (vitest, run with coverage by default)
-npm test                                          # full suite + coverage
-npm run test:watch                                # watch mode
-npx vitest run tests/lib/request.test.js          # single file
-npx vitest run --testNamePattern "createRequest"  # by test name
-npx vitest run tests/modules/router/              # a directory
+bun run test                                      # full suite + coverage
+bun run test:watch                                # watch mode
+bunx vitest run tests/lib/request.test.js         # single file
+bunx vitest run --testNamePattern "createRequest" # by test name
+bunx vitest run tests/modules/router/             # a directory
 
 # Type checking (no emit, no build step)
-npx tsc --noEmit
+bun run typecheck
 
 # Check formatting, lint, and import organization without changing files
-npx biome check .
+bun run biome:check
 
 # Apply Biome's safe and unsafe fixes (writes files)
-npm run check          # biome check --write .
+bun run biome          # biome check --write .
 
 # Spell check
-npm run spell          # cspell .
+bun run spell          # cspell .
+
+# Language policy: US English content, ASCII filenames (fails pre-commit and CI)
+bun run lang           # CJK check, cached locally in .cache/
+
+# File-size / complexity budget (see docs.local/D0910-file-size-budget.md)
+bun run size           # five-level distribution; fails on any file over budget without a marker
+bun run size:ratchet   # frozen exemptions and how far each still is
 ```
 
-Note: `.husky/pre-commit` runs `bun run test` (the `test` script above).
+Note: `.husky/pre-commit` runs, in order, `lang`, `biome:check`, the architecture
+contract tests, `size`, and finally the full test suite (cheap gates first).
 
 ## Architecture
 
@@ -78,8 +86,8 @@ A radix-tree router (`Node` + `Route` + `Router`) exposed as a `Step` factory vi
 ### Biome 2.5.8
 
 Biome owns formatting, linting, and import/export organization; there is no
-ESLint or Prettier configuration. Run `npx biome check .` for a read-only
-check. `npm run check` writes fixes, so use it only when changes are intended.
+ESLint or Prettier configuration. Run `bun run biome:check` for a read-only
+check. `bun run biome` writes fixes, so use it only when changes are intended.
 
 - Formatting uses 2-space indentation, a 100-character line width, single
   quotes, semicolons, trailing commas, and parenthesized arrow parameters for
@@ -92,10 +100,37 @@ check. `npm run check` writes fixes, so use it only when changes are intended.
 - Markdown is ignored because `files.ignoreUnknown` is enabled. Biome also
   excludes `node_modules`, `dist`, `coverage`, `.husky`, and `bun.lock`.
 
+### File size & complexity budget (enforced)
+
+Biome owns the gate: `style/noExcessiveLinesPerFile` (512 for source, 1024 under
+`tests/**`), `complexity/noExcessiveLinesPerFunction` (64 lines, source only) and
+`complexity/noExcessiveCognitiveComplexity` (16, source and tests). A violation is
+an **error**, so it fails `pre-commit` and CI.
+
+Five-level scale: ≤256 excellent / ≤512 acceptable / ≤1024 warning / ≤2048 critical /
+>2048 disaster (the 2048 red line is never exempt).
+
+Oversize files predating the budget are frozen behind a
+`// biome-ignore lint/style/noExcessiveLinesPerFile: ...` marker; they may not grow,
+and splitting one below its limit means removing both the marker and its entry in
+`tests/architecture/file-size-budget.test.js`. That contract test also pins the
+thresholds, so relaxing the budget requires editing it too.
+
+- `bun run size` — five-level distribution; also the gate, exiting 1 when a non-exempt file is over
+- `bun run size:ratchet` — exemption status and how many lines each still needs
+- Rationale, current numbers, and the frozen list: `docs.local/D0910-file-size-budget.md`.
+
 ## Language
 
+Two rules, enforced by `bun run lang` (fails `pre-commit` and CI). See
+`docs.local/D0910-language-policy.md`.
+
+- **Content**: US English, except everything under `docs.local/` and files named `*.zh-CN.*`.
+  Git-ignored paths (`.local/`, `.cache/`) are not read at all.
+- **Filenames**: printable ASCII everywhere — `docs.local/` and the git-ignored `.local/`
+  included. A name is an identifier, so it stays English even where the content may not.
 - Agent-facing conversation: Chinese unless told otherwise.
-- Docs, code comments, commit messages: English (exception: files under `.local/` may be Chinese).
+- CJK as data rather than prose: use escapes (`'\u4e2d'`), not literals.
 
 ## Agent skills
 

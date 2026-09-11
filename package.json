@@ -22,11 +22,15 @@
   },
   "scripts": {
     "test": "vitest --run --coverage",
+    "test:all": "bun run test && bun test tests/modules/data tests/modules/permission tests/architecture",
     "test:watch": "vitest --watch --coverage",
     "typecheck": "tsc --noEmit",
     "biome": "biome check --write .",
+    "biome:check": "biome check .",
+    "lang": "bun scripts/checkLanguage.js",
+    "size": "bun scripts/checkSize.js",
     "spell": "cspell .",
-    "check:all": "bun run typecheck && bun run biome && bun run spell",
+    "check:all": "bun run typecheck && bun run biome:check && bun run lang && bun run size && bun run spell",
     "prepare": "husky install"
   },
   "dependencies": {

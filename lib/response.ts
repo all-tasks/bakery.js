@@ -86,6 +86,7 @@ const validateArgument: Validators = {
   },
 };
 
+// biome-ignore lint/complexity/noExcessiveCognitiveComplexity: frozen legacy debt, see docs.local size budget
 function checkBodyType(value: unknown) {
   return typeof value === 'object'
     ? ['[object Array]', '[object Object]'].includes(Object.prototype.toString.call(value))
@@ -118,6 +119,7 @@ function getCookiesValue(cookies: string[], key: string) {
       : cookieValue.map((c) => c[1]);
 }
 
+// biome-ignore lint/complexity/noExcessiveLinesPerFunction: frozen legacy debt, see docs.local size budget
 function createResponse({
   status = 400,
   message = `${statuses(400)}`,
@@ -242,6 +244,7 @@ function createResponse({
       }
     },
 
+    // biome-ignore lint/complexity/noExcessiveCognitiveComplexity: frozen legacy debt, see docs.local size budget
     set(target, property, value) {
       if (typeof property === 'string') {
         property = aliases[property] || property;

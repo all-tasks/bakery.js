@@ -4,40 +4,61 @@ A RESTful API framework built on Bun.js following "Convention Over Configuration
 
 ## Language Rules
 
+Two rules, enforced by `bun run lang`; a violation fails `pre-commit` and CI. Scope,
+rationale and the local cache: `docs.local/D0910-language-policy.md`.
+
+**1. Content is US English.** Two exemptions:
+
+1. everything under `docs.local/`;
+2. files whose name carries an explicit marker segment, such as `README.zh-CN.md`.
+
+Anything git-ignored (`.local/`, `.cache/`) is not read at all, since it never reaches a commit,
+CI, or a release.
+
+**2. Filenames are ASCII, always.** Every file and directory name — `docs.local/` and the
+git-ignored `.local/` included — must be plain printable ASCII. A name is an identifier that gets
+pasted into commands, links and globs, so it stays English even where the content may not.
+
 - **Agent Communication**: Use Chinese unless otherwise specified
-- **Documentation**: Use English (except files in `.local/` directory which can use Chinese)
-- **Code Comments**: Use English
-- **Commit Messages**: Use English
+- **Documentation, code, comments, commit messages**: US English
+- **CJK as data, not prose**: write it as an escape (`'\u4e2d'`) rather than a literal
 
 ## Build & Test Commands
 
 ```bash
 # Run all tests with coverage
-npm test
+bun run test
 
 # Run tests in watch mode
-npm run test:watch
+bun run test:watch
 
 # Run a single test file
-npx vitest run tests/lib/request.test.js
+bunx vitest run tests/lib/request.test.js
 
 # Run tests matching a pattern
-npx vitest run --testNamePattern "createRequest"
+bunx vitest run --testNamePattern "createRequest"
 
 # Run tests in a specific directory
-npx vitest run tests/modules/router/
+bunx vitest run tests/modules/router/
 
 # Type checking (no build step - runs directly on Bun)
-npx tsc --noEmit
+bun run typecheck
 
 # Check formatting, lint, and import organization without changing files
-npx biome check .
+bun run biome:check
+
+# Language policy: US English content + ASCII filenames (hard gate)
+bun run lang           # CJK check, using the local cache in .cache/
+
+# File-size / complexity budget (hard gates; see the section below)
+bun run size           # five-level distribution; fails on any file over budget without a marker
+bun run size:ratchet   # frozen exemptions and how far each still is
 
 # Apply Biome's safe and unsafe fixes (writes files)
-npm run check
+bun run biome
 
 # Spell check
-npm run spell
+bun run spell
 ```
 
 ## Project Structure
@@ -208,7 +229,7 @@ describe('module "router" - class "Router"', async () => {
 ### Formatting & Lint (Biome)
 
 Biome 2.5.8 owns formatting, linting, and import/export organization. Check
-changes with `npx biome check .`; use `npm run check` only when file rewrites
+changes with `bun run biome:check`; use `bun run biome` only when file rewrites
 are intended.
 
 **Formatting**
@@ -234,6 +255,34 @@ are intended.
 
 Biome ignores unknown files, including Markdown. Its configured scope excludes
 `node_modules`, `dist`, `coverage`, `.husky`, and `bun.lock`.
+
+### File Size & Function Complexity (enforced)
+
+Budgets are **hard gates**, enforced by Biome and by
+`tests/architecture/file-size-budget.test.js`; a violation fails `pre-commit` and CI.
+Full rationale, the current distribution and the frozen exemption list live in
+`docs.local/D0910-file-size-budget.md`.
+
+| Level      | Lines     | Meaning                          |
+| ---------- | --------- | -------------------------------- |
+| excellent  | ≤256      | the target                       |
+| acceptable | 257–512   | allowed, but do not grow it      |
+| warning    | 513–1024  | over budget for source; split it |
+| critical   | 1025–2048 | must be split                    |
+| disaster   | >2048     | red line, never exempt           |
+
+- **Source files ≤512 lines** (`lib/`, `modules/`, `utils/`, `demos/`, `scripts/`, root entry);
+  **test files ≤1024** (`tests/`). Aim for ≤512, ideally ≤256 — split along real seams, never
+  artificially to hit a number.
+- **Functions ≤64 lines** and **cognitive complexity ≤16** in source. The function-length rule is
+  off under `tests/` (long `describe` blocks are structure, not logic); complexity still applies.
+- Oversize files that predate the budget are **frozen**: they carry a
+  `// biome-ignore lint/style/noExcessiveLinesPerFile: ...` marker and may not grow. Shrinking one
+  below its limit requires removing both its marker and its entry in the contract test's `FROZEN`
+  set.
+- Commands: `bun run size` (five-level distribution, and the gate itself - it exits 1 on any
+  file over budget without an exemption marker), `bun run size:ratchet` (exemption status), `bun run biome:check`
+  (all rules).
 
 ## Key Architectural Concepts
 
@@ -266,3 +315,19 @@ Route matching follows strict priority: **Exact > Param > Wildcard**
 - Forget `.js` extension on relative imports
 - Create empty catch blocks
 - Modify readonly properties directly (use private # fields)
+
+## Completion Artifacts
+
+When completing a module or a feature with meaningful standalone behavior:
+
+- Add one or more runnable examples under `demos/` that show its public API and key behavior.
+- Add a retrospective under `docs.local/` that records scope, validation evidence, and known gaps.
+
+## Agent Self-Guidance
+
+Chinese-language operating details (verified architecture notes, fact-check of docs vs. code,
+verification baseline, workflow specifics, and red lines) live in
+`docs.local/R0816-agent-guidance.md`. Treat it as binding in this repo; the sections above remain
+authoritative on style and architecture. Note: `modules/index.ts` exports router, permission,
+and resources (schema/jwt/session/store are not re-exported), and docs under `docs/` are empty
+placeholders — real documentation is in `docs.local/` and `modules/*/README.md`.

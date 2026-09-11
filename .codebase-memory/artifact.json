@@ -1,11 +1,11 @@
 {
   "schema_version": 2,
-  "commit": "a3a4f7cc29d8ab0439b3925887e548376cb71ccb",
-  "indexed_at": "2026-08-12T08:18:42Z",
+  "commit": "a6d02ca7d0eeb50a5eddbb6d6025ef2d2a85aa7e",
+  "indexed_at": "2026-08-13T07:29:03Z",
   "project": "mnt-sdc1-Works-bakery.js",
-  "nodes": 370,
-  "edges": 573,
-  "original_size": 2359296,
-  "compressed_size": 221104,
+  "nodes": 467,
+  "edges": 789,
+  "original_size": 2424832,
+  "compressed_size": 303451,
   "compression_level": 3
 }

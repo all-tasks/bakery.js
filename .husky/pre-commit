@@ -1,1 +1,19 @@
+set -e
+
+# Language policy: US English outside docs.local/ and *.zh-CN.* files. Runs first because the
+# local cache makes it the cheapest gate (unchanged files are not re-read).
+# See docs.local/D0910-language-policy.md.
+bun run lang
+
+# File-size / complexity budget: fails the commit on any new violation.
+# See docs.local/D0910-file-size-budget.md for the scale and the frozen exemptions.
+bun run biome:check
+
+# Structural contracts (dependency direction, file-size budget thresholds, language policy).
+bun test tests/architecture
+
+# Standalone budget check, so the limit holds even if Biome is unavailable.
+bun run size
+
+# Full test suite last: it is the slowest gate, so cheap failures surface first.
 bun run test

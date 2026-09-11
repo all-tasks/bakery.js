@@ -243,6 +243,7 @@ class Router {
     }
   }
 
+  // biome-ignore lint/complexity/noExcessiveLinesPerFunction: frozen legacy debt, see docs.local size budget
   routing() {
     const { routeTree, methodSteps } = this;
 
@@ -253,6 +254,7 @@ class Router {
       params: Record<string, string>;
     }
 
+    // biome-ignore lint/complexity/noExcessiveCognitiveComplexity lint/complexity/noExcessiveLinesPerFunction: frozen legacy debt, see docs.local size budget
     return async function routing(this: Context) {
       try {
         const { method, path } = this.request;

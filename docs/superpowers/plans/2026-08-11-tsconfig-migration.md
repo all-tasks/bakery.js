@@ -21,7 +21,7 @@
 
 **Files:**
 - Modify: `tsconfig.json`
-- Test: `npx tsc --noEmit`
+- Test: `bun run typecheck`
 
 **Interfaces:**
 - Consumes: `package.json#imports` aliases `#lib` and `#modules`.
@@ -41,8 +41,8 @@ Add `include` entries for `index.ts`, `index.d.ts`, `lib/**/*`, `modules/**/*`, 
 
 - [x] **Step 4: Verify the compiler configuration**
 
-Run `npx tsc --noEmit`. The compiler must not report removed-option, base-path, or non-relative path configuration errors. Address source diagnostics only when newly surfaced by this migration.
+Run `bun run typecheck`. The compiler must not report removed-option, base-path, or non-relative path configuration errors. Address source diagnostics only when newly surfaced by this migration.
 
 - [ ] **Step 5: Commit the configuration and plan**
 
-Stage only `tsconfig.json` and this plan, then create the commit `build: modernize TypeScript configuration`. If the repository hook cannot run because `yarn` is not installed, leave changes staged and report the exact hook failure instead of bypassing it.
+Stage only `tsconfig.json` and this plan, then create the commit `build: modernize TypeScript configuration`. If the repository hook cannot run in this environment, leave changes staged and report the exact hook failure instead of bypassing it.

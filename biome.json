@@ -7,7 +7,15 @@
   },
   "files": {
     "ignoreUnknown": true,
-    "includes": ["**", "!**/node_modules", "!**/dist", "!**/coverage", "!**/.husky", "!**/bun.lock"]
+    "includes": [
+      "**",
+      "!**/node_modules",
+      "!**/dist",
+      "!**/coverage",
+      "!**/.husky",
+      "!**/bun.lock",
+      "!**/.codebase-memory"
+    ]
   },
   "formatter": {
     "enabled": true,
@@ -42,7 +50,8 @@
         "noNonNullAssertion": "off",
         "useConst": "error",
         "useImportType": "warn",
-        "noParameterAssign": "off"
+        "noParameterAssign": "off",
+        "noExcessiveLinesPerFile": { "level": "error", "options": { "maxLines": 512 } }
       },
       "suspicious": {
         "noConsole": "off",
@@ -53,8 +62,28 @@
       "complexity": {
         "noUselessThisAlias": "warn",
         "useDateNow": "warn",
-        "noBannedTypes": "warn"
+        "noBannedTypes": "warn",
+        "noExcessiveLinesPerFunction": { "level": "error", "options": { "maxLines": 64 } },
+        "noExcessiveCognitiveComplexity": {
+          "level": "error",
+          "options": { "maxAllowedComplexity": 16 }
+        }
       }
     }
-  }
+  },
+  "overrides": [
+    {
+      "includes": ["tests/**"],
+      "linter": {
+        "rules": {
+          "style": {
+            "noExcessiveLinesPerFile": { "level": "error", "options": { "maxLines": 1024 } }
+          },
+          "complexity": {
+            "noExcessiveLinesPerFunction": "off"
+          }
+        }
+      }
+    }
+  ]
 }

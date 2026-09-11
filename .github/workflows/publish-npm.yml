@@ -1,4 +1,4 @@
-name: Publish to NPM and Tag with Yarn
+name: Publish to npm
 
 on:
   push:
@@ -14,27 +14,36 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v2
+        uses: actions/checkout@v4
         with:
           fetch-depth: 0
           persist-credentials: true
-      - name: Set up Node.js
-        uses: actions/setup-node@v2
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@v2
         with:
-          node-version: '20'
-          registry-url: 'https://registry.npmjs.org/'
+          bun-version: latest
+
+      # `bun publish` takes the registry token from .npmrc (it has no --token flag).
+      - name: Authenticate against the npm registry
+        run: echo "//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}" > "$HOME/.npmrc"
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.ALL_TASKS_NPM_TOKEN }}
 
       - name: Install dependencies
-        run: yarn install
+        run: bun install --frozen-lockfile
 
+      # `bun pm version` bumps package.json, commits, and creates the tag in one step.
+      # The `[skip ci]` marker matters: without it, that commit would retrigger this workflow.
       - name: Bump version and push tag
         run: |
           git config --global user.email "action@github.com"
           git config --global user.name "GitHub Action"
-          yarn version --patch --message "Upgrade to %s [skip ci]"
+          bun pm version patch --message "Upgrade to %s [skip ci]"
           git push --follow-tags origin HEAD:main
 
+      # The package is scoped (@all-tasks/bakery.js). Add `--access public` if it must be public.
       - name: Publish to npm
-        run: yarn publish --non-interactive
+        run: bun publish
         env:
           NODE_AUTH_TOKEN: ${{ secrets.ALL_TASKS_NPM_TOKEN }}

@@ -26,6 +26,6 @@ Bun REST framework and will not be copied.
 
 ## Verification
 
-Run `npx tsc --noEmit` after the update. Any newly surfaced errors will be
+Run `bun run typecheck` after the update. Any newly surfaced errors will be
 addressed only where they are caused by the configuration migration; unrelated
 pre-existing issues will be reported separately.

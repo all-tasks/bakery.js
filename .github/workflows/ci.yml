@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      # Fast gates first: language policy, formatting, lint, and the file-size/complexity budget.
+      - name: Language policy
+        run: bun run lang
+
+      - name: Biome (format, lint, complexity budget)
+        run: bun run biome:check
+
+      - name: Type check
+        run: bun run typecheck
+
+      - name: File-size budget
+        run: bun run size
+
+      - name: Structural contracts
+        run: bun test tests/architecture
+
+      # Full suite (Vitest + Bun tests) last.
+      - name: Tests
+        run: bun run test:all

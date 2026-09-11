@@ -8,7 +8,6 @@
     "blueprint/**",
     "docs.local/**",
     "bun.lockb",
-    "yarn.lock",
     "*.tsbuildinfo",
     ".codebase-memory/**"
   ],
@@ -21,8 +20,21 @@
     "airbnb",
     "vitest",
     "biomejs",
+    "bunx",
     "typebox",
     "standardschema",
-    "unvalidated"
+    "unvalidated",
+    "reentrancy",
+    "Crockford",
+    "dogfood",
+    "dogfoods",
+    "Kysely",
+    "lossily",
+    "macrotask",
+    "multikey",
+    "PRIMARYKEY",
+    "trunc",
+    "tmpdb",
+    "descheduled"
   ]
 }
