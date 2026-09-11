@@ -1,7 +1,7 @@
 # Data 模块
 
 > **状态：** 增量实现中。本 README 只描述当前真实已实现的内容。当前增量的报告见
-> `docs.local/V0911-data-next-inc2-implementation.md`；更早的报告记录了它之前的增量。
+> `docs.local/V0911-data-next-inc4-fix1.md`；更早的报告记录了它之前的增量。
 
 `modules/data-next` 给应用提供一个 `Data` 实例：一个已配置的后端资源（目前是 SQLite；
 PostgreSQL 与 MongoDB 已声明但尚未实现），拥有显式、可 await 的 `open()`/`close()` 生命周期、

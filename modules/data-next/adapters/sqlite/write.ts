@@ -62,7 +62,7 @@ function buildWritePort(
   return {
     async insert(row: PortableRow): Promise<PortableRow> {
       try {
-        return transactions.run(() => {
+        return await transactions.run(() => {
           exactRevision(row.revision, 'revision');
           const statement = buildInsert(definition, row);
           const inserted = database
@@ -77,7 +77,7 @@ function buildWritePort(
     },
     async updateById(command: UpdateCommand): Promise<UpdateOutcome> {
       try {
-        return transactions.run(() => {
+        return await transactions.run(() => {
           const statement = buildUpdate(definition, command);
           const updated = database
             .query<Record<string, unknown>, SQLQueryBindings[]>(statement.sql)
@@ -93,7 +93,7 @@ function buildWritePort(
     },
     async removeById(id: string): Promise<boolean> {
       try {
-        return transactions.run(() => {
+        return await transactions.run(() => {
           const removed = database
             .query<Record<string, unknown>, [string]>(
               `DELETE FROM ${quoteIdentifier(definition.storage)} WHERE ${quoteIdentifier('id')} = ? RETURNING ${quoteIdentifier('id')}`,

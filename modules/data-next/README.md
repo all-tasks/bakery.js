@@ -1,8 +1,8 @@
 # Data module
 
 > **Status**: incremental implementation. This README describes only what is actually implemented
-> today. See `docs.local/V0911-data-next-inc2-implementation.md` for the current increment's
-> report; earlier reports cover what came before it.
+> today. See `docs.local/V0911-data-next-inc4-fix1.md` for the current increment's report; earlier
+> reports cover what came before it.
 
 `modules/data-next` gives an application a `Data` instance: one configured backend resource
 (SQLite today; PostgreSQL and MongoDB are declared but not yet implemented) with an explicit,

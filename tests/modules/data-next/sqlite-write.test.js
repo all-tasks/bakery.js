@@ -2,10 +2,17 @@ import { afterEach, describe, expect, test } from 'bun:test';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { Worker } from 'node:worker_threads';
 import { sqliteError } from '../../../modules/data-next/adapters/sqlite/errors.js';
 import { openSqliteSession } from '../../../modules/data-next/adapters/sqlite/open.js';
 import { SqliteTransactionOwner } from '../../../modules/data-next/adapters/sqlite/transaction.js';
-import { declareModel } from '../../../modules/data-next/internal/declaration.js';
+import { DataError } from '../../../modules/data-next/errors.js';
+import { createGate, GATE, postDefinition, postRow } from './sqlite-write-race.fixture.js';
+
+const RACE_WORKER = new URL('./sqlite-write-race.worker.js', import.meta.url);
+const RACE_TIMEOUT = 20_000;
+const INSERT_POST =
+  'INSERT INTO "post" ("id", "revision", "createdAt", "updatedAt", "title", "active", "tags") VALUES (?, ?, ?, ?, ?, ?, ?)';
 
 const directories = [];
 
@@ -15,24 +22,42 @@ function fixture() {
   return join(directory, 'data.sqlite');
 }
 
-function definition() {
-  return declareModel('post', {
-    fields: { title: 'string', active: 'boolean', tags: ['string'], score: 'number?' },
-    indexes: [{ fields: ['title'], unique: true }],
+/** Runs a call that must fail and hands back the raw error, so a test can assert the driver's own
+ *  error before any mapper sees it - a crafted string can no longer be caught by the same handler
+ *  it is meant to exercise. */
+function captureDriverError(run) {
+  try {
+    run();
+  } catch (error) {
+    return error;
+  }
+  return undefined;
+}
+
+function spawnRaceWorker(file, gate, scenario, role) {
+  return new Worker(RACE_WORKER, { workerData: { file, gate, role, scenario } });
+}
+
+function raceOutcome(worker) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(
+      () => reject(new Error('a race worker never reported an outcome')),
+      RACE_TIMEOUT - 5_000,
+    );
+    worker.on('message', (message) => {
+      clearTimeout(timer);
+      if (message.type === 'failure') reject(new Error(`${message.role} ${message.message}`));
+      else resolve({ role: message.role, outcome: message.outcome });
+    });
+    worker.on('error', (error) => {
+      clearTimeout(timer);
+      reject(error);
+    });
   });
 }
 
-function row(id, title = 'First') {
-  return {
-    id,
-    revision: 1,
-    createdAt: 1,
-    updatedAt: 1,
-    title,
-    active: true,
-    tags: ['a'],
-    score: null,
-  };
+function raceExit(worker) {
+  return new Promise((resolve) => worker.on('exit', resolve));
 }
 
 afterEach(() => {
@@ -42,18 +67,18 @@ afterEach(() => {
 describe('sqlite ModelStore write slice', () => {
   test('inserts a complete decoded row that can be read by id', async () => {
     const session = await openSqliteSession({ name: 'test', dialect: 'sqlite', file: fixture() });
-    const store = session.bindModel(definition());
+    const store = session.bindModel(postDefinition());
     await store.prepare();
-    expect(await store.insert(row('one'))).toEqual(row('one'));
-    expect(await store.find({ where: { id: 'one' } })).toEqual([row('one')]);
+    expect(await store.insert(postRow('one'))).toEqual(postRow('one'));
+    expect(await store.find({ where: { id: 'one' } })).toEqual([postRow('one')]);
     await session.close();
   });
 
   test('updates atomically and advances exact integer revisions', async () => {
     const session = await openSqliteSession({ name: 'test', dialect: 'sqlite', file: fixture() });
-    const store = session.bindModel(definition());
+    const store = session.bindModel(postDefinition());
     await store.prepare();
-    await store.insert(row('one'));
+    await store.insert(postRow('one'));
     let outcome;
     for (let revision = 2; revision <= 4; revision++) {
       outcome = await store.updateById({
@@ -70,9 +95,9 @@ describe('sqlite ModelStore write slice', () => {
 
   test('distinguishes optimistic conflicts from unversioned missing rows', async () => {
     const session = await openSqliteSession({ name: 'test', dialect: 'sqlite', file: fixture() });
-    const store = session.bindModel(definition());
+    const store = session.bindModel(postDefinition());
     await store.prepare();
-    await store.insert(row('one'));
+    await store.insert(postRow('one'));
     expect(
       await store.updateById({ id: 'one', changes: {}, expectedRevision: 0, updatedAt: 2 }),
     ).toEqual({ kind: 'conflict' });
@@ -82,11 +107,11 @@ describe('sqlite ModelStore write slice', () => {
     await session.close();
   });
 
-  test('treats a stale update after deletion as a conflict', async () => {
+  test('treats a stale update after a same-connection deletion as a conflict', async () => {
     const session = await openSqliteSession({ name: 'test', dialect: 'sqlite', file: fixture() });
-    const store = session.bindModel(definition());
+    const store = session.bindModel(postDefinition());
     await store.prepare();
-    await store.insert(row('one'));
+    await store.insert(postRow('one'));
     await store.removeById('one');
     expect(
       await store.updateById({ id: 'one', changes: {}, expectedRevision: 1, updatedAt: 2 }),
@@ -96,9 +121,9 @@ describe('sqlite ModelStore write slice', () => {
 
   test('removes matching rows and reports absent rows', async () => {
     const session = await openSqliteSession({ name: 'test', dialect: 'sqlite', file: fixture() });
-    const store = session.bindModel(definition());
+    const store = session.bindModel(postDefinition());
     await store.prepare();
-    await store.insert(row('one'));
+    await store.insert(postRow('one'));
     expect(await store.removeById('one')).toBe(true);
     expect(await store.removeById('one')).toBe(false);
     await session.close();
@@ -106,10 +131,10 @@ describe('sqlite ModelStore write slice', () => {
 
   test('maps unique violations with their SQLite cause and leaves the row count unchanged', async () => {
     const session = await openSqliteSession({ name: 'test', dialect: 'sqlite', file: fixture() });
-    const store = session.bindModel(definition());
+    const store = session.bindModel(postDefinition());
     await store.prepare();
-    await store.insert(row('one'));
-    await expect(store.insert(row('two'))).rejects.toMatchObject({
+    await store.insert(postRow('one'));
+    await expect(store.insert(postRow('two'))).rejects.toMatchObject({
       code: 'unique_violation',
       cause: expect.any(Error),
     });
@@ -117,76 +142,284 @@ describe('sqlite ModelStore write slice', () => {
     await session.close();
   });
 
-  test('maps real locks to busy without mislabeling invalid SQL as busy', async () => {
+  test('maps a real lock to busy', async () => {
     const file = fixture();
     const first = await openSqliteSession({ name: 'first', dialect: 'sqlite', file });
     const second = await openSqliteSession({ name: 'second', dialect: 'sqlite', file });
-    const firstStore = first.bindModel(definition());
-    const secondStore = second.bindModel(definition());
+    const firstStore = first.bindModel(postDefinition());
+    const secondStore = second.bindModel(postDefinition());
     await firstStore.prepare();
+    await secondStore.prepare();
     first.raw.run('BEGIN EXCLUSIVE');
     try {
-      await expect(secondStore.insert(row('locked'))).rejects.toMatchObject({
+      await expect(secondStore.insert(postRow('locked'))).rejects.toMatchObject({
         code: 'busy',
         cause: expect.any(Error),
       });
     } finally {
       first.raw.run('ROLLBACK');
     }
-    try {
-      second.raw.run('not valid sql');
-      throw new Error('expected SQLite syntax failure');
-    } catch (error) {
-      expect(sqliteError(error)).toMatchObject({ code: 'invalid_data', cause: error });
-    }
     await first.close();
     await second.close();
   });
 
-  test('serializes two connections racing an optimistic update', async () => {
-    const file = fixture();
-    const first = await openSqliteSession({ name: 'first', dialect: 'sqlite', file });
-    const second = await openSqliteSession({ name: 'second', dialect: 'sqlite', file });
-    const firstStore = first.bindModel(definition());
-    const secondStore = second.bindModel(definition());
-    await firstStore.prepare();
-    await firstStore.insert(row('one'));
-    const outcomes = await Promise.all([
-      firstStore.updateById({
-        id: 'one',
-        changes: { title: 'First write' },
-        expectedRevision: 1,
-        updatedAt: 2,
-      }),
-      secondStore.updateById({
-        id: 'one',
-        changes: { title: 'Second write' },
-        expectedRevision: 1,
-        updatedAt: 3,
-      }),
-    ]);
-    expect(outcomes.filter((outcome) => outcome.kind === 'updated')).toHaveLength(1);
-    expect(outcomes.filter((outcome) => outcome.kind === 'conflict')).toHaveLength(1);
-    expect((await firstStore.find({ where: { id: 'one' } }))[0].revision).toBe(2);
-    await first.close();
-    await second.close();
-  });
-
-  test('rolls back failures and rejects nested transactions through one owner', async () => {
+  test('maps driver failures only after the driver error itself is captured and asserted', async () => {
     const session = await openSqliteSession({ name: 'test', dialect: 'sqlite', file: fixture() });
-    const store = session.bindModel(definition());
+    const store = session.bindModel(postDefinition());
     await store.prepare();
-    const owner = new SqliteTransactionOwner(session.raw);
-    expect(() =>
-      owner.run(() => {
-        session.raw.run(
-          'INSERT INTO "post" ("id", "revision", "createdAt", "updatedAt", "title", "active", "tags") VALUES (\'half\', 1, 1, 1, \'Half\', 1, \'[]\')',
-        );
-        throw new Error('fail halfway');
-      }),
-    ).toThrow('fail halfway');
-    expect(await store.count({})).toBe(0);
-    expect(() => owner.run(() => owner.run(() => undefined))).toThrow(/nested SQLite transactions/);
+    await store.insert(postRow('one'));
+
+    const syntax = captureDriverError(() => session.raw.run('not valid sql'));
+    const notNull = captureDriverError(() =>
+      session.raw.run(INSERT_POST, ['two', 1, 1, 1, 'Two', 1, null]),
+    );
+    const unique = captureDriverError(() =>
+      session.raw.run(INSERT_POST, ['three', 1, 1, 1, 'First', 1, '[]']),
+    );
+
+    for (const error of [syntax, notNull, unique]) {
+      expect(error).toBeInstanceOf(Error);
+      expect(error).not.toBeInstanceOf(DataError);
+    }
+    expect(syntax.name).toBe('SQLiteError');
+    expect(notNull.code).toBe('SQLITE_CONSTRAINT_NOTNULL');
+    expect(unique.code).toBe('SQLITE_CONSTRAINT_UNIQUE');
+
+    expect(sqliteError(syntax)).toMatchObject({ code: 'invalid_data', cause: syntax });
+    expect(sqliteError(notNull)).toMatchObject({ code: 'invalid_data', cause: notNull });
+    expect(sqliteError(unique)).toMatchObject({ code: 'unique_violation', cause: unique });
+    expect(await store.count({})).toBe(1);
     await session.close();
   });
+
+  test('waits for an async callback to settle, rolls back, and keeps the callback error', async () => {
+    const session = await openSqliteSession({ name: 'test', dialect: 'sqlite', file: fixture() });
+    const store = session.bindModel(postDefinition());
+    await store.prepare();
+    const owner = session.transactionOwner();
+    const failure = new Error('fail after await');
+    await expect(
+      owner.run(async (transaction) => {
+        transaction.run(INSERT_POST, ['half', 1, 1, 1, 'Half', 1, '[]']);
+        await Promise.resolve();
+        throw failure;
+      }),
+    ).rejects.toBe(failure);
+    expect(await store.count({})).toBe(0);
+
+    await expect(
+      owner.run(async (transaction) => {
+        transaction.run(INSERT_POST, ['later', 1, 1, 1, 'Later', 1, '[]']);
+        await Promise.resolve();
+      }),
+    ).resolves.toBeUndefined();
+    expect(await store.count({})).toBe(1);
+    await expect(owner.run(() => owner.run(() => undefined))).rejects.toThrow(
+      /nested SQLite transactions/,
+    );
+    await session.close();
+  });
+
+  test('publishes an async commit only after the callback settles', async () => {
+    const file = fixture();
+    const session = await openSqliteSession({ name: 'writer', dialect: 'sqlite', file });
+    const store = session.bindModel(postDefinition());
+    await store.prepare();
+    const observer = await openSqliteSession({ name: 'observer', dialect: 'sqlite', file });
+    const observerStore = observer.bindModel(postDefinition());
+    await observerStore.prepare();
+
+    let visibleDuringCallback;
+    await session.transactionOwner().run(async (transaction) => {
+      transaction.run(INSERT_POST, ['committed', 1, 1, 1, 'Committed', 1, '[]']);
+      await Promise.resolve();
+      visibleDuringCallback = await observerStore.count({});
+      await Promise.resolve();
+      expect(await observerStore.count({})).toBe(0);
+    });
+
+    expect(visibleDuringCallback).toBe(0);
+    expect(await observerStore.count({})).toBe(1);
+    await session.close();
+    await observer.close();
+  });
+
+  test('invalidates the handle and its statements once the transaction commits', async () => {
+    const session = await openSqliteSession({ name: 'test', dialect: 'sqlite', file: fixture() });
+    const store = session.bindModel(postDefinition());
+    await store.prepare();
+    const owner = session.transactionOwner();
+    let handle;
+    const statement = await owner.run(async (transaction) => {
+      handle = transaction;
+      transaction.run(INSERT_POST, ['committed', 1, 1, 1, 'Committed', 1, '[]']);
+      await Promise.resolve();
+      expect(await store.count({})).toBe(1);
+      return transaction.query('SELECT 1 AS value');
+    });
+
+    expect(await store.count({})).toBe(1);
+    expect(() => statement.get()).toThrow(/no longer active/);
+    expect(() => statement.all()).toThrow(/no longer active/);
+    expect(() => statement.run()).toThrow(/no longer active/);
+    expect(() => handle.query('SELECT 1 AS value')).toThrow(/no longer active/);
+    expect(() => handle.run('SELECT 1')).toThrow(/no longer active/);
+    await session.close();
+  });
+
+  test('invalidates the handle after rollback and still allows a later transaction', async () => {
+    const session = await openSqliteSession({ name: 'test', dialect: 'sqlite', file: fixture() });
+    const owner = session.transactionOwner();
+    let handle;
+    let statement;
+    await expect(
+      owner.run((transaction) => {
+        handle = transaction;
+        statement = transaction.query('SELECT 1 AS value');
+        throw new Error('rollback me');
+      }),
+    ).rejects.toThrow('rollback me');
+
+    expect(() => statement.get()).toThrow(/no longer active/);
+    expect(() => handle.query('SELECT 1 AS value')).toThrow(/no longer active/);
+    await expect(owner.run(() => undefined)).resolves.toBeUndefined();
+    expect(() => handle.run('SELECT 1')).toThrow(/no longer active/);
+    await session.close();
+  });
+
+  test('surfaces a BEGIN failure, skips ROLLBACK, and stays usable', async () => {
+    const calls = [];
+    let failNextBegin = true;
+    const owner = new SqliteTransactionOwner({
+      run(sql) {
+        calls.push(sql);
+        if (sql !== 'BEGIN IMMEDIATE' || !failNextBegin) return;
+        failNextBegin = false;
+        throw new Error('begin failed');
+      },
+    });
+
+    await expect(owner.run(() => undefined)).rejects.toThrow('begin failed');
+    expect(calls).toEqual(['BEGIN IMMEDIATE']);
+    await expect(owner.run(() => undefined)).resolves.toBeUndefined();
+    expect(calls).toEqual(['BEGIN IMMEDIATE', 'BEGIN IMMEDIATE', 'COMMIT']);
+  });
+
+  test('keeps the callback error and clears the handle when ROLLBACK fails', async () => {
+    const calls = [];
+    const owner = new SqliteTransactionOwner({
+      run(sql) {
+        calls.push(sql);
+        if (sql === 'ROLLBACK') throw new Error('rollback failed');
+      },
+    });
+    let handle;
+
+    await expect(
+      owner.run((transaction) => {
+        handle = transaction;
+        throw new Error('callback failed');
+      }),
+    ).rejects.toThrow('callback failed');
+
+    expect(calls).toEqual(['BEGIN IMMEDIATE', 'ROLLBACK']);
+    expect(() => handle.query('SELECT 1 AS value')).toThrow(/no longer active/);
+    await expect(owner.run(() => undefined)).resolves.toBeUndefined();
+    expect(calls).toEqual(['BEGIN IMMEDIATE', 'ROLLBACK', 'BEGIN IMMEDIATE', 'COMMIT']);
+  });
+
+  test('routes model writes through the owner the session already injected', async () => {
+    const session = await openSqliteSession({ name: 'test', dialect: 'sqlite', file: fixture() });
+    const store = session.bindModel(postDefinition());
+    await store.prepare();
+    const owner = session.transactionOwner();
+
+    await expect(owner.run(() => store.insert(postRow('inside')))).rejects.toThrow(
+      /nested SQLite transactions/,
+    );
+    expect(await store.count({})).toBe(0);
+    await expect(store.insert(postRow('outside'))).resolves.toEqual(postRow('outside'));
+    expect(await store.count({})).toBe(1);
+    await session.close();
+  });
+
+  test(
+    'settles a real two-connection write race on one row',
+    async () => {
+      const file = fixture();
+      const seed = await openSqliteSession({ name: 'seed', dialect: 'sqlite', file });
+      const seedStore = seed.bindModel(postDefinition());
+      await seedStore.prepare();
+      await seedStore.insert(postRow('one'));
+      await seed.close();
+
+      const gate = createGate();
+      const workers = [
+        spawnRaceWorker(file, gate, 'write-race', 'alpha'),
+        spawnRaceWorker(file, gate, 'write-race', 'beta'),
+      ];
+      const exits = Promise.all(workers.map(raceExit));
+      const results = await Promise.all(workers.map(raceOutcome));
+      expect(await exits).toEqual([0, 0]);
+      // Both threads announced a live connection and both passed the start line: the two writes
+      // were really issued from two threads, not queued one after the other on this one.
+      expect(Atomics.load(gate, GATE.ready)).toBe(2);
+      expect(Atomics.load(gate, GATE.go)).toBe(2);
+
+      expect(results.map((result) => result.outcome.kind).sort()).toEqual(['conflict', 'updated']);
+      const winner = results.find((result) => result.outcome.kind === 'updated');
+      const loser = results.find((result) => result.outcome.kind === 'conflict');
+      expect(loser.outcome).toEqual({ kind: 'conflict' });
+      expect(winner.outcome.row).toMatchObject({
+        id: 'one',
+        revision: 2,
+        updatedAt: 2,
+        title: winner.role,
+      });
+
+      const verifier = await openSqliteSession({ name: 'verify', dialect: 'sqlite', file });
+      const verifierStore = verifier.bindModel(postDefinition());
+      await verifierStore.prepare();
+      expect(await verifierStore.find({})).toEqual([
+        { ...postRow('one', winner.role), revision: 2, updatedAt: 2 },
+      ]);
+      await verifier.close();
+    },
+    RACE_TIMEOUT,
+  );
+
+  test(
+    'rejects a stale update that raced a delete on another connection',
+    async () => {
+      const file = fixture();
+      const seed = await openSqliteSession({ name: 'seed', dialect: 'sqlite', file });
+      const seedStore = seed.bindModel(postDefinition());
+      await seedStore.prepare();
+      await seedStore.insert(postRow('one'));
+      await seed.close();
+
+      const gate = createGate();
+      const workers = [
+        spawnRaceWorker(file, gate, 'delete-race', 'reader'),
+        spawnRaceWorker(file, gate, 'delete-race', 'deleter'),
+      ];
+      const exits = Promise.all(workers.map(raceExit));
+      const results = await Promise.all(workers.map(raceOutcome));
+      expect(await exits).toEqual([0, 0]);
+      expect(Atomics.load(gate, GATE.ready)).toBe(2);
+      expect(Atomics.load(gate, GATE.readDone)).toBe(1);
+      expect(Atomics.load(gate, GATE.deleteDone)).toBe(1);
+
+      const byRole = Object.fromEntries(results.map((result) => [result.role, result.outcome]));
+      expect(byRole.deleter).toEqual({ removed: true });
+      expect(byRole.reader).toEqual({ observedRevision: 1, outcome: { kind: 'conflict' } });
+
+      const verifier = await openSqliteSession({ name: 'verify', dialect: 'sqlite', file });
+      const verifierStore = verifier.bindModel(postDefinition());
+      await verifierStore.prepare();
+      expect(await verifierStore.find({})).toEqual([]);
+      await verifier.close();
+    },
+    RACE_TIMEOUT,
+  );
 });
