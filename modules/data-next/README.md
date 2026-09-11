@@ -45,8 +45,8 @@ Available now:
 
 Not implemented yet:
 
-- A public `Model` object remains unavailable; SQLite only has internal prepare/read support, and
-  write, transaction, and native operations remain unsupported.
+- A public `Model` object remains unavailable. SQLite has internal prepare/read/write support and
+  an adapter-owned transaction coordinator, but managed native operations remain unsupported.
 - PostgreSQL and MongoDB sessions. Their config shapes validate, but `open()` throws
   `DataError('unsupported')`.
 - Request-context injection (`data.context()`/`context.data`).
@@ -105,3 +105,8 @@ bun demos/18.data-next/index.js
 - `close()` never throws for being called more than once; it is safe to call defensively (e.g. in a
   `finally` block) even if `open()` was never called.
 - Declaring a duplicate model name throws `TypeError` synchronously, from `data.model()` itself.
+
+### Internal SQLite where semantics
+
+The internal SQLite store treats `{ in: [] }` as a predicate matching zero rows. Unknown field
+names, including inherited names such as `toString`, are invalid data rather than empty queries.

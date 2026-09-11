@@ -41,8 +41,8 @@ PostgreSQL 与 MongoDB 已声明但尚未实现），拥有显式、可 await �
 
 尚未实现：
 
-- 公共 `Model` 对象尚不可用；SQLite 仅有内部 prepare/read 支持，write、transaction 和 native
-  操作仍为 unsupported。
+- 公共 `Model` 对象尚不可用。SQLite 已有内部 prepare/read/write 支持和 adapter 拥有的事务协调器，
+  但 managed native 操作仍为 unsupported。
 - PostgreSQL 与 MongoDB 的 session。它们的配置形状能通过校验，但 `open()` 会抛出
   `DataError('unsupported')`。
 - request-context 注入（`data.context()`/`context.data`）。
@@ -99,3 +99,8 @@ bun demos/18.data-next/index.js
 - `close()` 不会因为被多次调用而报错；即使从未调用过 `open()`，也可以安全地防御性调用它
   （例如放在 `finally` 块里）。
 - 重复声明同一个 model 名会从 `data.model()` 本身同步抛出 `TypeError`。
+
+### Internal SQLite where semantics
+
+内部 SQLite store 将 `{ in: [] }` 视为匹配零行的谓词。未知字段名（包括 `toString` 等继承名称）会被
+视为 invalid data，而不是静默的空查询。

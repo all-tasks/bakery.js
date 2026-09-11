@@ -105,6 +105,23 @@ describe('sqlite ModelStore read slice', () => {
     await session.close();
   });
 
+  test('treats empty in arrays as no matches and rejects inherited field names', async () => {
+    const session = await openSqliteSession({ name: 'test', dialect: 'sqlite', file: fixture() });
+    const store = session.bindModel(definition());
+    await store.prepare();
+    session.raw
+      .prepare('INSERT INTO "post" VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
+      .run('one', 1, 1, 1, 'One', 1, '[]', null, null);
+    expect(await store.find({ where: { title: { in: [] } } })).toEqual([]);
+    for (const query of [{ where: { toString: null } }, { orderBy: { valueOf: 'asc' } }]) {
+      await expect(store.find(query)).rejects.toMatchObject({
+        code: 'invalid_data',
+        cause: expect.any(TypeError),
+      });
+    }
+    await session.close();
+  });
+
   test('preserves underscore and backslash literals in startsWith filters', async () => {
     const session = await openSqliteSession({ name: 'test', dialect: 'sqlite', file: fixture() });
     const store = session.bindModel(definition());
@@ -183,13 +200,13 @@ describe('sqlite ModelStore read slice', () => {
     }
   });
 
-  test('keeps write methods honestly unsupported', async () => {
+  test('keeps managed native methods honestly unsupported', async () => {
     const session = await openSqliteSession({ name: 'test', dialect: 'sqlite', file: fixture() });
-    const store = session.bindModel(definition());
-    await expect(store.insert({})).rejects.toBeInstanceOf(DataError);
-    await expect(store.insert({})).rejects.toMatchObject({ code: 'unsupported' });
-    await expect(store.updateById({})).rejects.toMatchObject({ code: 'unsupported' });
-    await expect(store.removeById('id')).rejects.toMatchObject({ code: 'unsupported' });
+    await expect(session.native.query('SELECT 1')).rejects.toBeInstanceOf(DataError);
+    await expect(session.native.run('SELECT 1')).rejects.toMatchObject({ code: 'unsupported' });
+    await expect(session.native.transaction(async () => session.native)).rejects.toMatchObject({
+      code: 'unsupported',
+    });
     await session.close();
   });
 

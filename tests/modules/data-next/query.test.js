@@ -48,7 +48,6 @@ describe('data-next query resolver', () => {
     const cases = [
       { unknown: 'value' },
       { active: { startsWith: 'no' } },
-      { title: { in: [] } },
       { active: 'not-a-boolean' },
       { count: Number.NaN },
       { count: '1' },

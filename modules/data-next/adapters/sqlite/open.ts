@@ -20,6 +20,8 @@ import { resolveQuery, resolveWhere } from '../../internal/query.js';
 import type { SqliteConfig } from '../../types.js';
 import { buildReadPort } from './read.js';
 import { ensure } from './schema.js';
+import { SqliteTransactionOwner } from './transaction.js';
+import { buildWritePort } from './write.js';
 
 function notImplemented(operation: string): never {
   throw new DataError(
@@ -39,11 +41,13 @@ function buildNative(): SqlNative {
   };
 }
 
-function buildStore(database: SqliteDatabase, definition: NormalizedModelDefinition): ModelStore {
+function buildStore(
+  database: SqliteDatabase,
+  definition: NormalizedModelDefinition,
+  transactions: SqliteTransactionOwner,
+): ModelStore {
   const read = buildReadPort(database, definition);
-  const unsupported = async (): Promise<never> => {
-    throw new DataError('unsupported', 'SQLite write operations are not implemented yet');
-  };
+  const write = buildWritePort(database, definition, transactions);
   return Object.freeze({
     prepare: () => ensure(database, definition),
     async find(query: unknown) {
@@ -55,9 +59,9 @@ function buildStore(database: SqliteDatabase, definition: NormalizedModelDefinit
     async exists(where: unknown) {
       return read.exists(resolveWhere(definition, where));
     },
-    insert: unsupported,
-    updateById: unsupported,
-    removeById: unsupported,
+    insert: write.insert,
+    updateById: write.updateById,
+    removeById: write.removeById,
   });
 }
 
@@ -66,12 +70,14 @@ function buildStore(database: SqliteDatabase, definition: NormalizedModelDefinit
 async function openSqliteSession(config: SqliteConfig): Promise<BackendSession> {
   const { Database } = await import('bun:sqlite');
   const database: SqliteDatabase = new Database(config.file ?? ':memory:');
+  const transactions = new SqliteTransactionOwner(database);
 
   return Object.freeze({
     kind: 'sqlite' as const,
     native: buildNative(),
     raw: database,
-    bindModel: (definition: NormalizedModelDefinition) => buildStore(database, definition),
+    bindModel: (definition: NormalizedModelDefinition) =>
+      buildStore(database, definition, transactions),
     async close(): Promise<void> {
       database.close();
     },

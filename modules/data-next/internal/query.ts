@@ -47,8 +47,9 @@ function validateValue(meta: FieldMeta, value: unknown): asserts value is Portab
 }
 
 function metaFor(definition: NormalizedModelDefinition, name: string): FieldMeta {
+  if (!Object.hasOwn(definition.fields, name))
+    invalid(new TypeError(`unknown query field "${name}"`));
   const meta = definition.fields[name];
-  if (!meta) invalid(new TypeError(`unknown query field "${name}"`));
   return meta;
 }
 
@@ -65,8 +66,8 @@ function resolveCondition(meta: FieldMeta, value: unknown): WhereCondition {
   const [operator] = keys;
   const operand = value[operator];
   if (operator === 'in') {
-    if (!Array.isArray(operand) || operand.length === 0)
-      invalid(new TypeError(`field "${meta.name}" requires a non-empty in array`));
+    if (!Array.isArray(operand))
+      invalid(new TypeError(`field "${meta.name}" requires an in array`));
     for (const item of operand) {
       if (item !== null) validateValue(meta, item);
     }

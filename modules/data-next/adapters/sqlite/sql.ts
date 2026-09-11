@@ -29,6 +29,7 @@ function conditionSql(
   }
   if (condition.op === 'in') {
     const values = condition.values;
+    if (values.length === 0) return '0 = 1';
     const nonNull = values.filter((value) => value !== null);
     const clauses: string[] = [];
     if (nonNull.length > 0) {
