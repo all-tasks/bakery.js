@@ -51,10 +51,10 @@ class DataLifecycle<Session extends BackendSession = BackendSession> {
     }
 
     this.#state = 'opening';
-    const attempt = establish();
-    this.#openAttempt = attempt;
     let session: Session;
     try {
+      const attempt = establish();
+      this.#openAttempt = attempt;
       session = await attempt;
     } catch (error) {
       this.#state = 'configured';

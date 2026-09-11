@@ -35,14 +35,19 @@ describe('Data - construction is zero I/O', () => {
     expect(() => new Data('sqlite')).toThrow(TypeError);
   });
 
-  test('postgres/mongo configs are accepted structurally (validated), but open() is unsupported', async () => {
-    const data = new Data({ name: 'pg', dialect: 'postgres', url: 'postgres://localhost/db' });
-    expect(data.state).toBe('configured');
-    await expect(data.open()).rejects.toThrow(DataError);
-    try {
-      await new Data({ name: 'pg2', dialect: 'postgres', url: 'postgres://localhost/db' }).open();
-    } catch (error) {
-      expect(error.code).toBe('unsupported');
+  test('unsupported dialect open() failures roll back and remain retryable', async () => {
+    const configs = [
+      { name: 'pg', dialect: 'postgres', url: 'postgres://localhost/db' },
+      { name: 'documents', dialect: 'mongo', url: 'mongodb://localhost', database: 'app' },
+    ];
+
+    for (const config of configs) {
+      const data = new Data(config);
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        await expect(data.open()).rejects.toMatchObject({ code: 'unsupported' });
+        expect(data.state).toBe('configured');
+        expect(() => data.native).toThrow(DataError);
+      }
     }
   });
 
@@ -159,6 +164,26 @@ describe('Data - native facade lease gating (BLOCKER-1, end to end on the public
       close: overrides.close ?? (async () => {}),
     };
   }
+
+  test('a synchronous opener throw rolls back, gates the facade, and permits retry', async () => {
+    let attempts = 0;
+    restoreOpener = setOpenerForTesting('sqlite', () => {
+      attempts += 1;
+      if (attempts === 1) {
+        throw new Error('synchronous connection failure');
+      }
+      return Promise.resolve(fakeSqlSession());
+    });
+    const data = new Data({ name: 'sql', dialect: 'sqlite', file: ':memory:' });
+
+    await expect(data.open()).rejects.toThrow('synchronous connection failure');
+    expect(data.state).toBe('configured');
+    expect(() => data.native).toThrow(DataError);
+
+    await data.open();
+    expect(data.state).toBe('open');
+    await data.close();
+  });
 
   test('a native handle cached before close() is rejected once closing starts', async () => {
     restoreOpener = setOpenerForTesting('sqlite', async () => fakeSqlSession());

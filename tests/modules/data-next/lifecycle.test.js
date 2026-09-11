@@ -75,6 +75,23 @@ describe('DataLifecycle - open()', () => {
     expect(lifecycle.state).toBe('configured');
   });
 
+  test('a synchronous establish() throw rolls back and permits another open()', async () => {
+    const lifecycle = new DataLifecycle();
+    const session = fakeSession();
+
+    await expect(
+      lifecycle.open(() => {
+        throw new Error('synchronous connection failure');
+      }),
+    ).rejects.toThrow('synchronous connection failure');
+    expect(lifecycle.state).toBe('configured');
+    expect(() => lifecycle.requireSession()).toThrow(DataError);
+
+    await expect(lifecycle.open(async () => session)).resolves.toBe(session);
+    expect(lifecycle.state).toBe('open');
+    expect(lifecycle.requireSession()).toBe(session);
+  });
+
   test('calling open() again once open throws a plain Error, not DataError', async () => {
     const lifecycle = new DataLifecycle();
     await lifecycle.open(async () => fakeSession());
