@@ -15,15 +15,28 @@ function isJson(value: unknown): value is JsonValue {
   )
     return true;
   if (Array.isArray(value)) return value.every(isJson);
-  return typeof value === 'object' && Object.values(value).every(isJson);
+  if (typeof value !== 'object') return false;
+  const prototype = Object.getPrototypeOf(value);
+  return (
+    (prototype === Object.prototype || prototype === null) && Object.values(value).every(isJson)
+  );
 }
 
 function encodeValue(field: FieldMeta, value: PortableValue): SQLQueryBindings {
   if (value === null) return null;
-  if (field.isArray || field.base === 'json') return JSON.stringify(value);
-  if (field.base === 'boolean') return value === true ? 1 : 0;
+  if (field.isArray) {
+    if (Array.isArray(value) && value.every((item) => typeof item === 'string')) {
+      return JSON.stringify(value);
+    }
+    throw invalid(field.name, new TypeError('expected string array'));
+  }
+  if (field.base === 'json') {
+    if (isJson(value)) return JSON.stringify(value);
+    throw invalid(field.name, new TypeError('expected JSON value'));
+  }
+  if (field.base === 'boolean' && typeof value === 'boolean') return value ? 1 : 0;
   if (field.base === 'string' && typeof value === 'string') return value;
-  if (field.base === 'number' && typeof value === 'number') return value;
+  if (field.base === 'number' && typeof value === 'number' && Number.isFinite(value)) return value;
   throw invalid(field.name, new TypeError(`expected ${field.base}`));
 }
 

@@ -16,6 +16,7 @@ import type {
   NormalizedModelDefinition,
   SqlNative,
 } from '../../internal/ports.js';
+import { resolveQuery, resolveWhere } from '../../internal/query.js';
 import type { SqliteConfig } from '../../types.js';
 import { buildReadPort } from './read.js';
 import { ensure } from './schema.js';
@@ -45,7 +46,15 @@ function buildStore(database: SqliteDatabase, definition: NormalizedModelDefinit
   };
   return Object.freeze({
     prepare: () => ensure(database, definition),
-    ...read,
+    async find(query: unknown) {
+      return read.find(resolveQuery(definition, query));
+    },
+    async count(where: unknown) {
+      return read.count(resolveWhere(definition, where));
+    },
+    async exists(where: unknown) {
+      return read.exists(resolveWhere(definition, where));
+    },
     insert: unsupported,
     updateById: unsupported,
     removeById: unsupported,

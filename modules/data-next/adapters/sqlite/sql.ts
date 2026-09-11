@@ -16,25 +16,19 @@ interface CompiledSql {
 function quoteIdentifier(identifier: string): string {
   return `"${identifier.replaceAll('"', '""')}"`;
 }
-function field(definition: NormalizedModelDefinition, name: string): FieldMeta {
-  const meta = definition.fields[name];
-  if (!meta) throw new TypeError(`unknown query field "${name}"`);
-  return meta;
-}
 function conditionSql(
   column: string,
   meta: FieldMeta,
   condition: WhereCondition,
   params: SQLQueryBindings[],
 ): string {
-  if ('eq' in condition) {
-    if (condition.eq === null) return `${column} IS NULL`;
-    params.push(encodeValue(meta, condition.eq));
+  if (condition.op === 'is_null') return `${column} IS NULL`;
+  if (condition.op === 'eq') {
+    params.push(encodeValue(meta, condition.value));
     return `${column} = ?`;
   }
-  if ('in' in condition) {
-    const values = condition.in;
-    if (values.length === 0) return '0 = 1';
+  if (condition.op === 'in') {
+    const values = condition.values;
     const nonNull = values.filter((value) => value !== null);
     const clauses: string[] = [];
     if (nonNull.length > 0) {
@@ -44,33 +38,31 @@ function conditionSql(
     if (values.length !== nonNull.length) clauses.push(`${column} IS NULL`);
     return `(${clauses.join(' OR ')})`;
   }
-  if ('has' in condition) {
-    params.push(condition.has);
+  if (condition.op === 'has') {
+    params.push(condition.value);
     return `EXISTS (SELECT 1 FROM json_each(${column}) WHERE value = ?)`;
   }
-  const escaped = condition.startsWith
+  const escaped = condition.value
     .replaceAll('\\', '\\\\')
     .replaceAll('%', '\\%')
     .replaceAll('_', '\\_');
   params.push(`${escaped}%`);
   return `${column} LIKE ? ESCAPE '\\'`;
 }
-function compileWhere(definition: NormalizedModelDefinition, where: WhereClause = {}): CompiledSql {
+function compileWhere(definition: NormalizedModelDefinition, where: WhereClause = []): CompiledSql {
   const params: SQLQueryBindings[] = [];
-  const clauses = Object.entries(where).map(([name, value]) => {
-    const meta = field(definition, name);
-    const column = quoteIdentifier(name);
-    return value !== null && typeof value === 'object' && !Array.isArray(value)
-      ? conditionSql(column, meta, value as WhereCondition, params)
-      : conditionSql(column, meta, { eq: value }, params);
+  const clauses = where.map((condition) => {
+    const meta = definition.fields[condition.field];
+    if (!meta) throw new TypeError(`unknown resolved query field "${condition.field}"`);
+    return conditionSql(quoteIdentifier(condition.field), meta, condition, params);
   });
   return { sql: clauses.length ? ` WHERE ${clauses.join(' AND ')}` : '', params };
 }
 function compileFind(definition: NormalizedModelDefinition, query: ResolvedQuery): CompiledSql {
   const where = compileWhere(definition, query.where);
   const order = query.orderBy
-    ? Object.entries(query.orderBy).map(([name, direction]) => {
-        field(definition, name);
+    ? query.orderBy.map(({ field: name, direction }) => {
+        if (!definition.fields[name]) throw new TypeError(`unknown resolved query field "${name}"`);
         if (direction !== 'asc' && direction !== 'desc')
           throw new TypeError('order direction must be asc or desc');
         return `${quoteIdentifier(name)} ${direction.toUpperCase()}`;

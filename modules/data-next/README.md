@@ -45,11 +45,8 @@ Available now:
 
 Not implemented yet:
 
-- A public `Model` object with CRUD (`create`/`findById`/`findOne`/`findMany`/`updateById`/
-  `deleteById`). `model()` only registers the declaration today.
-- A public `Model` object remains unavailable, so SQLite's internal schema preparation,
-  verification, codecs, and read port are not yet application-callable. Writes and transactions
-  remain unavailable; `native.query/run/transaction` are still stubs.
+- A public `Model` object remains unavailable; SQLite only has internal prepare/read support, and
+  write, transaction, and native operations remain unsupported.
 - PostgreSQL and MongoDB sessions. Their config shapes validate, but `open()` throws
   `DataError('unsupported')`.
 - Request-context injection (`data.context()`/`context.data`).

@@ -28,6 +28,17 @@ function definition() {
   });
 }
 
+function createCompatibleTable(
+  database,
+  { id = 'TEXT PRIMARY KEY NOT NULL', title = 'TEXT NOT NULL' } = {},
+) {
+  database.run(`CREATE TABLE "post" (
+    "id" ${id}, "revision" REAL NOT NULL, "createdAt" REAL NOT NULL,
+    "updatedAt" REAL NOT NULL, "title" ${title}, "active" INTEGER NOT NULL,
+    "tags" TEXT NOT NULL, "meta" TEXT, "score" REAL
+  )`);
+}
+
 afterEach(() => {
   for (const directory of directories.splice(0)) rmSync(directory, { recursive: true });
 });
@@ -65,7 +76,7 @@ describe('sqlite ModelStore read slice', () => {
       },
     ]);
     expect(await store.count({ tags: { has: 'one' } })).toBe(1);
-    expect(await store.exists({ id: { eq: 'missing' } })).toBe(false);
+    expect(await store.exists({ id: 'missing' })).toBe(false);
     await session.close();
   });
 
@@ -77,6 +88,34 @@ describe('sqlite ModelStore read slice', () => {
       .prepare('INSERT INTO "post" VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
       .run('bad', 1, 1, 2, 'Bad', 2, 'not-json', '{}', null);
     await expect(store.find({})).rejects.toMatchObject({ code: 'invalid_data' });
+    await session.close();
+  });
+
+  test('rejects boolean and number query coercion without reading rows', async () => {
+    const session = await openSqliteSession({ name: 'test', dialect: 'sqlite', file: fixture() });
+    const store = session.bindModel(definition());
+    await store.prepare();
+    const invalidQueries = [{ active: 'not-a-boolean' }, { score: Number.NaN }, { score: '1' }];
+    for (const where of invalidQueries) {
+      await expect(store.find({ where })).rejects.toMatchObject({
+        code: 'invalid_data',
+        cause: expect.any(TypeError),
+      });
+    }
+    await session.close();
+  });
+
+  test('preserves underscore and backslash literals in startsWith filters', async () => {
+    const session = await openSqliteSession({ name: 'test', dialect: 'sqlite', file: fixture() });
+    const store = session.bindModel(definition());
+    await store.prepare();
+    session.raw
+      .prepare('INSERT INTO "post" VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
+      .run('literal', 1, 1, 1, 'a_\\b', 1, '[]', null, null);
+    session.raw
+      .prepare('INSERT INTO "post" VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
+      .run('wildcard', 1, 1, 1, 'axb', 1, '[]', null, null);
+    expect(await store.count({ title: { startsWith: 'a_\\' } })).toBe(1);
     await session.close();
   });
 
@@ -126,11 +165,128 @@ describe('sqlite ModelStore read slice', () => {
     await session.close();
   });
 
+  test('maps a real second-connection lock to busy', async () => {
+    const file = fixture();
+    const first = await openSqliteSession({ name: 'first', dialect: 'sqlite', file });
+    const second = await openSqliteSession({ name: 'second', dialect: 'sqlite', file });
+    await first.bindModel(definition()).prepare();
+    first.raw.run('BEGIN EXCLUSIVE');
+    try {
+      await expect(second.bindModel(definition()).prepare()).rejects.toMatchObject({
+        code: 'busy',
+        cause: expect.any(Error),
+      });
+    } finally {
+      first.raw.run('ROLLBACK');
+      await first.close();
+      await second.close();
+    }
+  });
+
   test('keeps write methods honestly unsupported', async () => {
     const session = await openSqliteSession({ name: 'test', dialect: 'sqlite', file: fixture() });
     const store = session.bindModel(definition());
     await expect(store.insert({})).rejects.toBeInstanceOf(DataError);
     await expect(store.insert({})).rejects.toMatchObject({ code: 'unsupported' });
+    await expect(store.updateById({})).rejects.toMatchObject({ code: 'unsupported' });
+    await expect(store.removeById('id')).rejects.toMatchObject({ code: 'unsupported' });
+    await session.close();
+  });
+
+  test('creates a system id column that rejects null', async () => {
+    const session = await openSqliteSession({ name: 'test', dialect: 'sqlite', file: fixture() });
+    await session.bindModel(definition()).prepare();
+    expect(() => session.raw.run('INSERT INTO "post" ("id") VALUES (NULL)')).toThrow();
+    await session.close();
+  });
+
+  test('blocks a complete prebuilt table with no primary key', async () => {
+    const session = await openSqliteSession({ name: 'test', dialect: 'sqlite', file: fixture() });
+    createCompatibleTable(session.raw, { id: 'TEXT NOT NULL' });
+    await expect(session.bindModel(definition()).prepare()).rejects.toMatchObject({
+      code: 'schema_drift',
+    });
+    await session.close();
+  });
+
+  test('blocks nullable declarations stored as not null', async () => {
+    const session = await openSqliteSession({ name: 'test', dialect: 'sqlite', file: fixture() });
+    createCompatibleTable(session.raw, { title: 'TEXT NOT NULL' });
+    const nullable = declareModel('post', { fields: { title: 'string?' } });
+    await expect(session.bindModel(nullable).prepare()).rejects.toMatchObject({
+      code: 'schema_drift',
+    });
+    await session.close();
+  });
+
+  test('blocks non-null declarations stored as nullable', async () => {
+    const session = await openSqliteSession({ name: 'test', dialect: 'sqlite', file: fixture() });
+    createCompatibleTable(session.raw, { title: 'TEXT' });
+    await expect(session.bindModel(definition()).prepare()).rejects.toMatchObject({
+      code: 'schema_drift',
+    });
+    await session.close();
+  });
+
+  test('blocks partial unique indexes but accepts a custom complete index name', async () => {
+    const session = await openSqliteSession({ name: 'test', dialect: 'sqlite', file: fixture() });
+    createCompatibleTable(session.raw);
+    session.raw.run(
+      'CREATE UNIQUE INDEX "title_unique" ON "post" ("title") WHERE "title" <> \'skip\'',
+    );
+    await expect(session.bindModel(definition()).prepare()).rejects.toMatchObject({
+      code: 'schema_drift',
+    });
+    session.raw.run('DROP INDEX "title_unique"');
+    session.raw.run('CREATE UNIQUE INDEX "title_unique" ON "post" ("title")');
+    expect(await session.bindModel(definition()).prepare()).toEqual({ ok: true, warnings: [] });
+    await session.close();
+  });
+
+  test('blocks a unique index with non-default collation', async () => {
+    const session = await openSqliteSession({ name: 'test', dialect: 'sqlite', file: fixture() });
+    createCompatibleTable(session.raw);
+    session.raw.run('CREATE UNIQUE INDEX "title_unique" ON "post" ("title" COLLATE NOCASE)');
+    await expect(session.bindModel(definition()).prepare()).rejects.toMatchObject({
+      code: 'schema_drift',
+    });
+    await session.close();
+  });
+
+  test('creates unambiguous index names for formerly colliding field sequences', async () => {
+    const session = await openSqliteSession({ name: 'test', dialect: 'sqlite', file: fixture() });
+    const collision = declareModel('post', {
+      fields: { a_b: 'string', c: 'string', a: 'string', b_c: 'string' },
+      indexes: [{ fields: ['a_b', 'c'] }, { fields: ['a', 'b_c'] }],
+    });
+    await expect(session.bindModel(collision).prepare()).resolves.toMatchObject({ ok: true });
+    const indexes = session.raw
+      .query('PRAGMA index_list("post")')
+      .all()
+      .filter((index) => index.origin !== 'pk');
+    expect(indexes).toHaveLength(2);
+    expect(new Set(indexes.map((index) => index.name)).size).toBe(2);
+    await session.close();
+  });
+
+  test('rolls back a failed first schema creation so a retry is complete', async () => {
+    const session = await openSqliteSession({ name: 'test', dialect: 'sqlite', file: fixture() });
+    const duplicate = declareModel('post', {
+      fields: { title: 'string' },
+      indexes: [{ fields: ['title'] }, { fields: ['title'] }],
+    });
+    await expect(session.bindModel(duplicate).prepare()).rejects.toMatchObject({
+      code: 'invalid_data',
+    });
+    expect(
+      session.raw
+        .query("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'post'")
+        .get(),
+    ).toBeNull();
+    await expect(session.bindModel(definition()).prepare()).resolves.toEqual({
+      ok: true,
+      warnings: [],
+    });
     await session.close();
   });
 });

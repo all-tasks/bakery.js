@@ -49,15 +49,16 @@ type PortableScalar = string | number | boolean | null;
 type PortableValue = PortableScalar | readonly string[] | JsonValue;
 
 type WhereCondition =
-  | { readonly eq: PortableValue }
-  | { readonly in: readonly PortableValue[] }
-  | { readonly has: string }
-  | { readonly startsWith: string };
-type WhereClause = Readonly<Record<string, PortableValue | WhereCondition>>;
+  | { readonly field: string; readonly op: 'eq'; readonly value: PortableValue }
+  | { readonly field: string; readonly op: 'in'; readonly values: readonly PortableValue[] }
+  | { readonly field: string; readonly op: 'has'; readonly value: string }
+  | { readonly field: string; readonly op: 'starts_with'; readonly value: string }
+  | { readonly field: string; readonly op: 'is_null' };
+type WhereClause = readonly WhereCondition[];
 type OrderDirection = 'asc' | 'desc';
 interface ResolvedQuery {
   readonly where?: WhereClause;
-  readonly orderBy?: Readonly<Record<string, OrderDirection>>;
+  readonly orderBy?: readonly { readonly field: string; readonly direction: OrderDirection }[];
   readonly limit?: number;
   readonly offset?: number;
 }
@@ -145,9 +146,9 @@ type BackendSession =
 interface ModelStore {
   prepare(): Promise<SchemaReport>;
   insert(row: PortableRow): Promise<PortableRow>;
-  find(query: ResolvedQuery): Promise<readonly PortableRow[]>;
-  count(where: WhereClause): Promise<number>;
-  exists(where: WhereClause): Promise<boolean>;
+  find(query: unknown): Promise<readonly PortableRow[]>;
+  count(where: unknown): Promise<number>;
+  exists(where: unknown): Promise<boolean>;
   updateById(command: UpdateCommand): Promise<UpdateOutcome>;
   removeById(id: string): Promise<boolean>;
 }
