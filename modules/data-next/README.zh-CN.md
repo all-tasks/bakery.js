@@ -43,8 +43,8 @@ PostgreSQL 与 MongoDB 已声明但尚未实现），拥有显式、可 await �
 
 - 带 CRUD 的公开 `Model` 对象（`create`/`findById`/`findOne`/`findMany`/`updateById`/
   `deleteById`）。目前 `model()` 只注册声明。
-- 任何后端的 schema 创建/校验、读、写与事务（包括 SQLite —— `native.query/run/transaction`
-  目前是占位）。
+- 公共 `Model` 对象尚不可用；SQLite 内部的 schema 准备、校验、编解码和读端口因此尚不能由应用直接调用。写和
+  事务仍不可用；`native.query/run/transaction` 仍是占位。
 - PostgreSQL 与 MongoDB 的 session。它们的配置形状能通过校验，但 `open()` 会抛出
   `DataError('unsupported')`。
 - request-context 注入（`data.context()`/`context.data`）。

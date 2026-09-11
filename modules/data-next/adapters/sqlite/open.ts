@@ -1,8 +1,7 @@
-// Establishes a `bun:sqlite` session for one Data instance: connection creation, and the raw/
-// native shapes a `BackendSession` exposes. Schema inspection, reads, writes, and transactions are
-// a later increment - `native.query/run/transaction` and `bindModel()` below are stubs that throw
-// `DataError('unsupported')` until that lands. `open.ts` only loads/configures the driver and
-// composes the session object; it must never grow CRUD logic itself.
+// Establishes a `bun:sqlite` session for one Data instance and composes its private ModelStore
+// seam. The store prepares schemas and reads rows; writes and managed-native operations remain
+// honest unsupported placeholders. `open.ts` only loads/configures the driver and composes ports;
+// it must never grow CRUD logic itself.
 //
 // `bun:sqlite` is loaded with a dynamic import (value-level) behind a type-only import (type-
 // level, erased at compile time) so this file never forces a top-level `bun:sqlite` resolution -
@@ -11,8 +10,15 @@
 import type { Database as SqliteDatabase } from 'bun:sqlite';
 
 import { DataError } from '../../errors.js';
-import type { BackendSession, SqlNative } from '../../internal/ports.js';
+import type {
+  BackendSession,
+  ModelStore,
+  NormalizedModelDefinition,
+  SqlNative,
+} from '../../internal/ports.js';
 import type { SqliteConfig } from '../../types.js';
+import { buildReadPort } from './read.js';
+import { ensure } from './schema.js';
 
 function notImplemented(operation: string): never {
   throw new DataError(
@@ -32,6 +38,20 @@ function buildNative(): SqlNative {
   };
 }
 
+function buildStore(database: SqliteDatabase, definition: NormalizedModelDefinition): ModelStore {
+  const read = buildReadPort(database, definition);
+  const unsupported = async (): Promise<never> => {
+    throw new DataError('unsupported', 'SQLite write operations are not implemented yet');
+  };
+  return Object.freeze({
+    prepare: () => ensure(database, definition),
+    ...read,
+    insert: unsupported,
+    updateById: unsupported,
+    removeById: unsupported,
+  });
+}
+
 /** Establishes a `bun:sqlite` connection and wraps it in a `BackendSession`. `config.file`
  *  defaults to `:memory:` (no file left on disk) when omitted. */
 async function openSqliteSession(config: SqliteConfig): Promise<BackendSession> {
@@ -42,7 +62,7 @@ async function openSqliteSession(config: SqliteConfig): Promise<BackendSession> 
     kind: 'sqlite' as const,
     native: buildNative(),
     raw: database,
-    bindModel: () => notImplemented('bindModel'),
+    bindModel: (definition: NormalizedModelDefinition) => buildStore(database, definition),
     async close(): Promise<void> {
       database.close();
     },

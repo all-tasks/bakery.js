@@ -47,8 +47,9 @@ Not implemented yet:
 
 - A public `Model` object with CRUD (`create`/`findById`/`findOne`/`findMany`/`updateById`/
   `deleteById`). `model()` only registers the declaration today.
-- Schema creation/verification, reads, writes, and transactions for any backend (including
-  SQLite - `native.query/run/transaction` are stubs).
+- A public `Model` object remains unavailable, so SQLite's internal schema preparation,
+  verification, codecs, and read port are not yet application-callable. Writes and transactions
+  remain unavailable; `native.query/run/transaction` are still stubs.
 - PostgreSQL and MongoDB sessions. Their config shapes validate, but `open()` throws
   `DataError('unsupported')`.
 - Request-context injection (`data.context()`/`context.data`).

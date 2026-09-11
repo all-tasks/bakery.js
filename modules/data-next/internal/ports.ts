@@ -48,6 +48,20 @@ type JsonValue =
 type PortableScalar = string | number | boolean | null;
 type PortableValue = PortableScalar | readonly string[] | JsonValue;
 
+type WhereCondition =
+  | { readonly eq: PortableValue }
+  | { readonly in: readonly PortableValue[] }
+  | { readonly has: string }
+  | { readonly startsWith: string };
+type WhereClause = Readonly<Record<string, PortableValue | WhereCondition>>;
+type OrderDirection = 'asc' | 'desc';
+interface ResolvedQuery {
+  readonly where?: WhereClause;
+  readonly orderBy?: Readonly<Record<string, OrderDirection>>;
+  readonly limit?: number;
+  readonly offset?: number;
+}
+
 /** A fully-materialized row as adapters read/write it: declared fields plus the four system
  *  fields, all reduced to backend-portable values. */
 type PortableRow = Readonly<Record<string, PortableValue>>;
@@ -131,9 +145,9 @@ type BackendSession =
 interface ModelStore {
   prepare(): Promise<SchemaReport>;
   insert(row: PortableRow): Promise<PortableRow>;
-  find(query: unknown): Promise<readonly PortableRow[]>;
-  count(where: unknown): Promise<number>;
-  exists(where: unknown): Promise<boolean>;
+  find(query: ResolvedQuery): Promise<readonly PortableRow[]>;
+  count(where: WhereClause): Promise<number>;
+  exists(where: WhereClause): Promise<boolean>;
   updateById(command: UpdateCommand): Promise<UpdateOutcome>;
   removeById(id: string): Promise<boolean>;
 }
@@ -143,9 +157,9 @@ interface SchemaPort {
 }
 
 interface ReadPort {
-  find(query: unknown): Promise<readonly PortableRow[]>;
-  count(where: unknown): Promise<number>;
-  exists(where: unknown): Promise<boolean>;
+  find(query: ResolvedQuery): Promise<readonly PortableRow[]>;
+  count(where: WhereClause): Promise<number>;
+  exists(where: WhereClause): Promise<boolean>;
 }
 
 interface WritePort {
@@ -179,10 +193,13 @@ export type {
   PortableUserPatch,
   PortableValue,
   ReadPort,
+  ResolvedQuery,
   SchemaPort,
   SchemaReport,
   SqlNative,
   UpdateCommand,
   UpdateOutcome,
+  WhereClause,
+  WhereCondition,
   WritePort,
 };
