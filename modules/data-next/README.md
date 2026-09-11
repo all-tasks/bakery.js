@@ -28,16 +28,17 @@ Available now:
 - `new Data(config)` - synchronous, zero I/O. `config` is `{ name, dialect: 'sqlite', file? }` for
   SQLite (`file` defaults to `:memory:`), or the structurally-validated `postgres`/`mongo` shapes
   (accepted at construction time; using them throws - see below).
-- `await data.open({ closeWith? })` - establishes the backend session. `closeWith` accepts any
-  object with `addEventListener('close', ...)`/`removeEventListener('close', ...)` (a real
-  `Bakery` instance qualifies today, since it extends `EventTarget`, even though nothing in Bakery
-  dispatches a `'close'` event yet).
+- `await data.open()` - establishes the backend session.
 - `await data.close()` - idempotent, and terminal: a closed `Data` instance cannot be reopened.
+  Always available, including while an `open()` call is still in flight.
 - `data.model(name, definition)` - synchronous, zero I/O, callable before or after `open()`. A
   model name may be declared once per `Data` instance; a duplicate (even identical) declaration
   throws synchronously. Does **not** yet return a usable model object - see below.
 - `data.native` / `data.raw` - available only after `open()`; throw `DataError('not_connected')`
-  before open, after close, or during open/close in progress. For SQLite, `data.raw` is the
+  before open, after close, or during open/close in progress. Reading `data.native` returns a
+  stable, lifecycle-owned facade whose methods each re-check that same gate on every call - a
+  reference read while `open` is rejected just like a fresh read would be once `close()` starts,
+  instead of only the read that produced it staying gated. For SQLite, `data.raw` is the
   `bun:sqlite` `Database` instance; `data.native.query/run/transaction` exist (so the shape is
   fixed) but currently reject with `DataError('unsupported')` - no query execution is implemented
   yet.
@@ -51,6 +52,11 @@ Not implemented yet:
 - PostgreSQL and MongoDB sessions. Their config shapes validate, but `open()` throws
   `DataError('unsupported')`.
 - Request-context injection (`data.context()`/`context.data`).
+- A host-driven, awaitable close callback (e.g. `open({ closeWith })` registering `Data#close`
+  with a Bakery instance so a shutting-down Bakery can await it before exiting). This needs a
+  Bakery-side lifecycle API - an awaitable close-callback registry - that does not exist yet;
+  Bakery's own broader lifecycle and observability API is tracked as follow-up work. Until that
+  API lands, `Data` only supports manual `await data.close()`.
 
 ## Usage
 
@@ -71,17 +77,21 @@ try {
   console.log(error instanceof DataError, error.code); // true 'not_connected'
 }
 
-const bakery = new EventTarget(); // stand-in for a real Bakery instance
-await data.open({ closeWith: bakery });
+await data.open();
 
-data.raw; // the bun:sqlite Database instance
-await data.native.query('SELECT 1'); // rejects: DataError('unsupported') - not implemented yet
+try {
+  data.raw; // the bun:sqlite Database instance
+  await data.native.query('SELECT 1'); // not implemented yet
+} catch (error) {
+  console.log(error instanceof DataError, error.code); // true 'unsupported'
+} finally {
+  await data.close(); // idempotent
+}
 
-await data.close(); // idempotent
 await data.close(); // no-op
 ```
 
-This is exactly the walkthrough in `demos/18.data-next/index.js` - run it directly:
+This follows the same walkthrough as `demos/18.data-next/index.js` - run it directly:
 
 ```bash
 bun demos/18.data-next/index.js

@@ -25,18 +25,19 @@ PostgreSQL 与 MongoDB 已声明但尚未实现），拥有显式、可 await �
 - `new Data(config)` —— 同步，零 I/O。SQLite 的 `config` 形如 `{ name, dialect: 'sqlite', file? }`
   （`file` 省略时默认为 `:memory:`）；`postgres`/`mongo` 的形状会在构造时做结构校验（校验通过，
   但使用会抛错 —— 见下文）。
-- `await data.open({ closeWith? })` —— 建立后端 session。`closeWith` 接受任何拥有
-  `addEventListener('close', ...)`/`removeEventListener('close', ...)` 的对象（真实的 `Bakery`
-  实例今天就满足这个条件，因为它继承自 `EventTarget`，尽管 Bakery 目前还不会派发 `'close'`
-  事件）。
-- `await data.close()` —— 幂等，且是终态：已关闭的 `Data` 实例无法重新打开。
+- `await data.open()` —— 建立后端 session。
+- `await data.close()` —— 幂等，且是终态：已关闭的 `Data` 实例无法重新打开。即使 `open()`
+  仍在进行中，`close()` 也始终可用。
 - `data.model(name, definition)` —— 同步、零 I/O，可在 `open()` 前后调用。同一个 `Data` 实例上
   一个 model 名只能声明一次；重复声明（即使内容完全相同）也会同步报错。**尚不会**返回可用的
   model 对象 —— 见下文。
 - `data.native` / `data.raw` —— 只有 `open()` 之后才可用；在 open 之前、close 之后，或
-  open/close 正在进行中访问会抛出 `DataError('not_connected')`。对 SQLite 而言，`data.raw` 是
-  `bun:sqlite` 的 `Database` 实例；`data.native.query/run/transaction` 已存在（形状已固定），
-  但目前会以 `DataError('unsupported')` 拒绝 —— 尚未实现真正的查询执行。
+  open/close 正在进行中访问会抛出 `DataError('not_connected')`。读取 `data.native` 得到的是一个
+  稳定的、由生命周期拥有的 facade —— 它的每个方法在每次调用时都会重新检查同一个门禁：即使是
+  在 `open` 期间读到的引用，一旦 `close()` 开始，同样会被拒绝，而不是只有重新读取 getter 才会
+  被拒绝。对 SQLite 而言，`data.raw` 是 `bun:sqlite` 的 `Database` 实例；
+  `data.native.query/run/transaction` 已存在（形状已固定），但目前会以 `DataError('unsupported')`
+  拒绝 —— 尚未实现真正的查询执行。
 
 尚未实现：
 
@@ -47,6 +48,10 @@ PostgreSQL 与 MongoDB 已声明但尚未实现），拥有显式、可 await �
 - PostgreSQL 与 MongoDB 的 session。它们的配置形状能通过校验，但 `open()` 会抛出
   `DataError('unsupported')`。
 - request-context 注入（`data.context()`/`context.data`）。
+- 宿主驱动、可 await 的关闭回调（例如 `open({ closeWith })` 把 `Data#close` 注册给一个 Bakery
+  实例，让正在关闭的 Bakery 能够 await 它再退出）。这需要一个尚不存在的 Bakery 侧生命周期
+  API —— 一个可 await 的关闭回调注册表；Bakery 自身更广义的生命周期与可观察性 API 被列为后续
+  工作。在该 API 落地之前，`Data` 只支持手动 `await data.close()`。
 
 ## 使用方法
 
@@ -67,17 +72,21 @@ try {
   console.log(error instanceof DataError, error.code); // true 'not_connected'
 }
 
-const bakery = new EventTarget(); // 代替真实 Bakery 实例
-await data.open({ closeWith: bakery });
+await data.open();
 
-data.raw; // bun:sqlite 的 Database 实例
-await data.native.query('SELECT 1'); // 拒绝：DataError('unsupported') —— 尚未实现
+try {
+  data.raw; // bun:sqlite 的 Database 实例
+  await data.native.query('SELECT 1'); // 尚未实现
+} catch (error) {
+  console.log(error instanceof DataError, error.code); // true 'unsupported'
+} finally {
+  await data.close(); // 幂等
+}
 
-await data.close(); // 幂等
 await data.close(); // 空操作
 ```
 
-这正是 `demos/18.data-next/index.js` 里的完整流程 —— 可以直接运行：
+这与 `demos/18.data-next/index.js` 里的流程一致 —— 可以直接运行：
 
 ```bash
 bun demos/18.data-next/index.js

@@ -9,7 +9,7 @@
 import Data from './Data.js';
 import { DataError } from './errors.js';
 
-export type { ModelDeclaration, OpenOptions } from './Data.js';
+export type { ModelDeclaration } from './Data.js';
 export type { DataErrorCode, DataErrorOptions } from './errors.js';
 export { classifyDataErrorCode, RETRYABLE_DATA_ERROR_CODES } from './errors.js';
 export type {

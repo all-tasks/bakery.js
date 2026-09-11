@@ -1,6 +1,6 @@
 // Pure, zero-I/O model declaration validation: turns a raw model declaration into a frozen,
-// normalized `NormalizedModelDefinition` (see ./ports.ts). No driver dependency, no import of the
-// old `modules/data/**` implementation - this is the first seam of the new data-next architecture
+// normalized `NormalizedModelDefinition` (see ./ports.ts). No driver dependency - this is the
+// declaration seam of the data-next architecture
 // (docs.local/agent-session-data-architecture/internal-architecture-draft.md).
 
 import type { IndexDefinition, ScalarBaseType } from '../types.js';

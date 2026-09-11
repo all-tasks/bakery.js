@@ -106,16 +106,23 @@ interface MongoNative {
 // see that file's header for the state machine this seam is gated behind.
 // ---------------------------------------------------------------------------------------------
 
-/** One live connection/client to a backend, installed after a successful `open()` and released on
- *  `close()`. `bindModel()` is how a `Model` (a later increment) obtains its `ModelStore` on first
- *  use - nothing about declaring a model requires a session (see internal/declaration.ts). */
-interface BackendSession {
-  readonly kind: 'sqlite' | 'postgres' | 'mongo';
-  readonly native: SqlNative | MongoNative;
+type BackendKind = 'sqlite' | 'postgres' | 'mongo';
+
+interface BackendSessionBase {
   readonly raw: unknown;
   bindModel(definition: NormalizedModelDefinition): ModelStore;
   close(): Promise<void>;
 }
+
+/** One live connection/client to a backend, installed after a successful `open()` and released on
+ *  `close()`. `bindModel()` is how a `Model` (a later increment) obtains its `ModelStore` on first
+ *  use - nothing about declaring a model requires a session (see internal/declaration.ts). A real
+ *  discriminated union: narrowing on `kind` narrows `native` along with it (sqlite/postgres to
+ *  `SqlNative`, mongo to `MongoNative`) with no cast required at the call site. */
+type BackendSession =
+  | (BackendSessionBase & { readonly kind: 'sqlite'; readonly native: SqlNative })
+  | (BackendSessionBase & { readonly kind: 'postgres'; readonly native: SqlNative })
+  | (BackendSessionBase & { readonly kind: 'mongo'; readonly native: MongoNative });
 
 /** The one shared backend seam: a persistence capability bound to a single model on a single
  *  session. Composed internally from `SchemaPort` + `ReadPort` + `WritePort` - adapters may keep
@@ -159,6 +166,7 @@ interface Observer {
 }
 
 export type {
+  BackendKind,
   BackendSession,
   FieldMeta,
   JsonValue,

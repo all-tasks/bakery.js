@@ -1,6 +1,9 @@
 // Behavior contract for modules/data-next's public `Data` shell (INC-2): construction is zero
-// I/O, open()/close() lifecycle gating, synchronous model() declaration, and a real `bun:sqlite`
-// open/close smoke test.
+// I/O, open()/close() lifecycle gating, synchronous model() declaration, a real `bun:sqlite`
+// open/close smoke test, and the public native facade's lease gating (BLOCKER-1 fix-2). The
+// gating tests use `internal/openers.js`'s `setOpenerForTesting()` to substitute a fake
+// `BackendSession` for the `sqlite` dialect - the only seam a fake is allowed at - so every
+// assertion below still goes through the real, public `Data.open()/close()/native` surface.
 //
 // Framework: bun:test (not vitest, see vitest.config.js's `test.exclude`) - run with
 //   bun test tests/modules/data-next/data.test.js
@@ -10,6 +13,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import Data, { DataError } from '../../../modules/data-next/index.js';
+import { setOpenerForTesting } from '../../../modules/data-next/internal/openers.js';
 
 describe('Data - construction is zero I/O', () => {
   test('constructing with a valid sqlite config does not open anything', () => {
@@ -40,6 +44,21 @@ describe('Data - construction is zero I/O', () => {
     } catch (error) {
       expect(error.code).toBe('unsupported');
     }
+  });
+
+  test('a failed open() leaves no session installed - a retry with a working opener succeeds', async () => {
+    const restore = setOpenerForTesting('sqlite', async () => {
+      throw new Error('connection refused');
+    });
+    const data = new Data({ name: 'sql', dialect: 'sqlite', file: ':memory:' });
+    await expect(data.open()).rejects.toThrow('connection refused');
+    expect(data.state).toBe('configured');
+    expect(() => data.native).toThrow(DataError);
+    restore();
+
+    await data.open();
+    expect(data.state).toBe('open');
+    await data.close();
   });
 });
 
@@ -114,33 +133,150 @@ describe('Data - open()/close() lifecycle', () => {
   });
 });
 
-describe('Data - closeWith', () => {
-  function fakeBakery() {
-    const target = new EventTarget();
-    return target;
+describe('Data - native facade lease gating (BLOCKER-1, end to end on the public facade)', () => {
+  let restoreOpener;
+
+  afterEach(() => {
+    if (restoreOpener) {
+      restoreOpener();
+      restoreOpener = undefined;
+    }
+  });
+
+  function fakeSqlSession(overrides = {}) {
+    return {
+      kind: 'sqlite',
+      native: {
+        query: async () => [],
+        run: async () => {},
+        transaction: async (fn) => fn({ query: async () => [], run: async () => {} }),
+        ...overrides.native,
+      },
+      raw: {},
+      bindModel: () => {
+        throw new Error('not used in these tests');
+      },
+      close: overrides.close ?? (async () => {}),
+    };
   }
 
-  test('registers only after open() succeeds and fires on the host\'s "close" event', async () => {
-    const bakery = fakeBakery();
+  test('a native handle cached before close() is rejected once closing starts', async () => {
+    restoreOpener = setOpenerForTesting('sqlite', async () => fakeSqlSession());
     const data = new Data({ name: 'sql', dialect: 'sqlite', file: ':memory:' });
-    await data.open({ closeWith: bakery });
-    expect(data.state).toBe('open');
+    await data.open();
 
-    bakery.dispatchEvent(new Event('close'));
-    await Promise.resolve();
-    await Promise.resolve();
+    const native = data.native;
+    const closePromise = data.close();
 
+    await expect(native.query('SELECT 1')).rejects.toMatchObject({ code: 'not_connected' });
+    await closePromise;
+  });
+
+  test('a native handle cached before close() is rejected after closed', async () => {
+    restoreOpener = setOpenerForTesting('sqlite', async () => fakeSqlSession());
+    const data = new Data({ name: 'sql', dialect: 'sqlite', file: ':memory:' });
+    await data.open();
+
+    const native = data.native;
+    await data.close();
+
+    await expect(native.query('SELECT 1')).rejects.toMatchObject({ code: 'not_connected' });
+  });
+
+  test('close() waits for an in-flight native operation to finish before closing the session', async () => {
+    let releaseOperation;
+    const operationGate = new Promise((resolve) => {
+      releaseOperation = resolve;
+    });
+    let sessionClosed = false;
+    restoreOpener = setOpenerForTesting('sqlite', async () =>
+      fakeSqlSession({
+        native: {
+          query: async () => {
+            await operationGate;
+            return [];
+          },
+        },
+        close: async () => {
+          sessionClosed = true;
+        },
+      }),
+    );
+
+    const data = new Data({ name: 'sql', dialect: 'sqlite', file: ':memory:' });
+    await data.open();
+
+    const operationPromise = data.native.query('SELECT 1');
+    const closePromise = data.close();
+    expect(data.state).toBe('closing');
+    expect(sessionClosed).toBe(false);
+
+    releaseOperation();
+    await operationPromise;
+    await closePromise;
+
+    expect(sessionClosed).toBe(true);
     expect(data.state).toBe('closed');
   });
 
-  test('manual close() unregisters the callback (a later host "close" event is a no-op)', async () => {
-    const bakery = fakeBakery();
+  test('an operation that throws mid-flight still releases its lease, so close() completes', async () => {
+    let sessionClosed = false;
+    restoreOpener = setOpenerForTesting('sqlite', async () =>
+      fakeSqlSession({
+        native: {
+          query: async () => {
+            throw new Error('driver boom');
+          },
+        },
+        close: async () => {
+          sessionClosed = true;
+        },
+      }),
+    );
+
     const data = new Data({ name: 'sql', dialect: 'sqlite', file: ':memory:' });
-    await data.open({ closeWith: bakery });
+    await data.open();
+
+    await expect(data.native.query('SELECT 1')).rejects.toThrow('driver boom');
     await data.close();
 
-    expect(() => bakery.dispatchEvent(new Event('close'))).not.toThrow();
+    expect(sessionClosed).toBe(true);
     expect(data.state).toBe('closed');
+  });
+
+  test('transaction() holds its lease for the entire callback, not just the call that starts it', async () => {
+    let releaseCallback;
+    const callbackGate = new Promise((resolve) => {
+      releaseCallback = resolve;
+    });
+    let sessionClosed = false;
+    restoreOpener = setOpenerForTesting('sqlite', async () =>
+      fakeSqlSession({
+        native: {
+          transaction: async (fn) => {
+            await callbackGate;
+            return fn({ query: async () => [], run: async () => {} });
+          },
+        },
+        close: async () => {
+          sessionClosed = true;
+        },
+      }),
+    );
+
+    const data = new Data({ name: 'sql', dialect: 'sqlite', file: ':memory:' });
+    await data.open();
+
+    const txPromise = data.native.transaction(async (tx) => tx.query('SELECT 1'));
+    const closePromise = data.close();
+    expect(data.state).toBe('closing');
+    expect(sessionClosed).toBe(false);
+
+    releaseCallback();
+    await txPromise;
+    await closePromise;
+
+    expect(sessionClosed).toBe(true);
   });
 });
 

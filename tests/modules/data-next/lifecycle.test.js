@@ -1,7 +1,8 @@
 // Behavior contract for modules/data-next/internal/lifecycle.ts's `DataLifecycle`: the state
-// machine, in-flight operation leases, and `closeWith` registration/deregistration timing. Tested
-// directly against the controller (not through `Data`) since INC-2's `Data` has no operation that
-// itself holds a lease long enough to observe draining - see the module's INC-2 report.
+// machine and the in-flight operation lease `withSession()` holds. Tested directly against the
+// controller (unit-level correctness of the state machine itself) - the separate claim that a
+// public `Data` operation actually uses this gating is covered end to end in data.test.js via the
+// `internal/openers.js` fake-session seam, per the INC-2 fix-2 report.
 //
 // Framework: bun:test (not vitest, see vitest.config.js's `test.exclude`) - run with
 //   bun test tests/modules/data-next/lifecycle.test.js
@@ -23,6 +24,16 @@ function fakeSession(overrides = {}) {
   };
 }
 
+function deferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
 describe('DataLifecycle - initial state', () => {
   test('starts "configured"', () => {
     expect(new DataLifecycle().state).toBe('configured');
@@ -38,9 +49,9 @@ describe('DataLifecycle - initial state', () => {
     }
   });
 
-  test('acquireLease() throws DataError("not_connected") before open()', () => {
+  test('withSession() throws DataError("not_connected") before open()', async () => {
     const lifecycle = new DataLifecycle();
-    expect(() => lifecycle.acquireLease()).toThrow(DataError);
+    await expect(lifecycle.withSession(async (session) => session)).rejects.toThrow(DataError);
   });
 });
 
@@ -125,17 +136,132 @@ describe('DataLifecycle - close()', () => {
     expect(closeCalls).toBe(1);
   });
 
-  test('requireSession() and acquireLease() throw DataError("not_connected") once closed', async () => {
+  test('requireSession() and withSession() throw DataError("not_connected") once closed', async () => {
     const lifecycle = new DataLifecycle();
     await lifecycle.open(async () => fakeSession());
     await lifecycle.close();
     expect(() => lifecycle.requireSession()).toThrow(DataError);
-    expect(() => lifecycle.acquireLease()).toThrow(DataError);
+    await expect(lifecycle.withSession(async (session) => session)).rejects.toThrow(DataError);
   });
 });
 
-describe('DataLifecycle - in-flight leases gate close()', () => {
-  test('close() rejects new leases immediately but waits for the held one to release', async () => {
+describe('DataLifecycle - close() during opening (BLOCKER-2)', () => {
+  test('close() while opening does not throw; it waits for establish() then closes', async () => {
+    const lifecycle = new DataLifecycle();
+    const establishGate = deferred();
+    let sessionClosed = false;
+
+    const openPromise = lifecycle.open(async () => {
+      await establishGate.promise;
+      return fakeSession({
+        close: async () => {
+          sessionClosed = true;
+        },
+      });
+    });
+    expect(lifecycle.state).toBe('opening');
+
+    const closePromise = lifecycle.close();
+    expect(sessionClosed).toBe(false);
+
+    establishGate.resolve();
+    await openPromise;
+    await closePromise;
+
+    expect(sessionClosed).toBe(true);
+    expect(lifecycle.state).toBe('closed');
+  });
+
+  test('close() while opening reaches "closed" (not stuck) if establish() fails', async () => {
+    const lifecycle = new DataLifecycle();
+    const establishGate = deferred();
+
+    const openPromise = lifecycle.open(async () => {
+      await establishGate.promise;
+      throw new Error('connection refused');
+    });
+    const closePromise = lifecycle.close();
+
+    establishGate.reject(new Error('connection refused'));
+    await expect(openPromise).rejects.toThrow('connection refused');
+    await closePromise;
+
+    expect(lifecycle.state).toBe('closed');
+  });
+
+  test('a second close() call while waiting out opening joins the same attempt', async () => {
+    const lifecycle = new DataLifecycle();
+    const establishGate = deferred();
+    let closeCalls = 0;
+
+    const openPromise = lifecycle.open(async () => {
+      await establishGate.promise;
+      return fakeSession({
+        close: async () => {
+          closeCalls += 1;
+        },
+      });
+    });
+
+    const [closeA, closeB] = [lifecycle.close(), lifecycle.close()];
+    establishGate.resolve();
+    await openPromise;
+    await Promise.all([closeA, closeB]);
+
+    expect(closeCalls).toBe(1);
+    expect(lifecycle.state).toBe('closed');
+  });
+});
+
+describe('DataLifecycle - close() failure still reaches a terminal state (BLOCKER-2)', () => {
+  test('a rejected session.close() still ends at state "closed"', async () => {
+    const lifecycle = new DataLifecycle();
+    await lifecycle.open(async () =>
+      fakeSession({
+        close: async () => {
+          throw new Error('driver close failed');
+        },
+      }),
+    );
+
+    await expect(lifecycle.close()).rejects.toThrow('driver close failed');
+    expect(lifecycle.state).toBe('closed');
+  });
+
+  test('a close() call after a failed close() is an idempotent no-op', async () => {
+    const lifecycle = new DataLifecycle();
+    await lifecycle.open(async () =>
+      fakeSession({
+        close: async () => {
+          throw new Error('driver close failed');
+        },
+      }),
+    );
+
+    await expect(lifecycle.close()).rejects.toThrow('driver close failed');
+    await expect(lifecycle.close()).resolves.toBeUndefined();
+    expect(lifecycle.state).toBe('closed');
+  });
+
+  test('concurrent close() calls against a failing driver share the same rejection', async () => {
+    const lifecycle = new DataLifecycle();
+    await lifecycle.open(async () =>
+      fakeSession({
+        close: async () => {
+          throw new Error('driver close failed');
+        },
+      }),
+    );
+
+    const results = await Promise.allSettled([lifecycle.close(), lifecycle.close()]);
+    expect(results[0].status).toBe('rejected');
+    expect(results[1].status).toBe('rejected');
+    expect(lifecycle.state).toBe('closed');
+  });
+});
+
+describe('DataLifecycle - withSession() gates and drains (BLOCKER-1 controller-level unit test)', () => {
+  test('close() rejects new withSession() calls immediately but waits for the held one', async () => {
     const lifecycle = new DataLifecycle();
     let sessionClosed = false;
     await lifecycle.open(async () =>
@@ -146,100 +272,43 @@ describe('DataLifecycle - in-flight leases gate close()', () => {
       }),
     );
 
-    const release = lifecycle.acquireLease();
+    const operationGate = deferred();
+    const operationPromise = lifecycle.withSession(async () => {
+      await operationGate.promise;
+      return 'done';
+    });
 
     const closePromise = lifecycle.close();
     expect(lifecycle.state).toBe('closing');
-    expect(() => lifecycle.acquireLease()).toThrow(DataError);
+    await expect(lifecycle.withSession(async (session) => session)).rejects.toThrow(DataError);
     expect(sessionClosed).toBe(false);
 
-    release();
+    operationGate.resolve();
+    expect(await operationPromise).toBe('done');
     await closePromise;
 
     expect(sessionClosed).toBe(true);
     expect(lifecycle.state).toBe('closed');
   });
 
-  test('releasing an already-released lease is a safe no-op', async () => {
+  test('a throwing operation still releases its lease, so close() can complete', async () => {
     const lifecycle = new DataLifecycle();
-    await lifecycle.open(async () => fakeSession());
-    const release = lifecycle.acquireLease();
-    release();
-    expect(() => release()).not.toThrow();
-    await lifecycle.close();
-  });
-});
-
-describe('DataLifecycle - closeWith', () => {
-  function fakeHost() {
-    const listeners = new Set();
-    return {
-      addEventListener: (type, listener) => {
-        expect(type).toBe('close');
-        listeners.add(listener);
-      },
-      removeEventListener: (type, listener) => {
-        expect(type).toBe('close');
-        listeners.delete(listener);
-      },
-      dispatchClose: () => {
-        for (const listener of listeners) {
-          listener();
-        }
-      },
-      get size() {
-        return listeners.size;
-      },
-    };
-  }
-
-  test('registers only after a successful open(), not before', async () => {
-    const lifecycle = new DataLifecycle();
-    const host = fakeHost();
-    expect(host.size).toBe(0);
-    await lifecycle.open(async () => fakeSession(), host);
-    expect(host.size).toBe(1);
-  });
-
-  test('a rejected open() never registers a listener', async () => {
-    const lifecycle = new DataLifecycle();
-    const host = fakeHost();
-    await expect(
-      lifecycle.open(async () => {
-        throw new Error('boom');
-      }, host),
-    ).rejects.toThrow('boom');
-    expect(host.size).toBe(0);
-  });
-
-  test('manual close() unregisters the listener', async () => {
-    const lifecycle = new DataLifecycle();
-    const host = fakeHost();
-    await lifecycle.open(async () => fakeSession(), host);
-    await lifecycle.close();
-    expect(host.size).toBe(0);
-  });
-
-  test('the host firing "close" triggers Data\'s own close()', async () => {
-    const lifecycle = new DataLifecycle();
-    const host = fakeHost();
     let sessionClosed = false;
-    await lifecycle.open(
-      async () =>
-        fakeSession({
-          close: async () => {
-            sessionClosed = true;
-          },
-        }),
-      host,
+    await lifecycle.open(async () =>
+      fakeSession({
+        close: async () => {
+          sessionClosed = true;
+        },
+      }),
     );
 
-    host.dispatchClose();
-    // The listener fires close() without anything awaiting it (see lifecycle.ts's header) - give
-    // the microtask queue a turn to let that in-flight close() settle.
-    await Promise.resolve();
-    await Promise.resolve();
+    await expect(
+      lifecycle.withSession(async () => {
+        throw new Error('operation boom');
+      }),
+    ).rejects.toThrow('operation boom');
 
+    await lifecycle.close();
     expect(sessionClosed).toBe(true);
     expect(lifecycle.state).toBe('closed');
   });
