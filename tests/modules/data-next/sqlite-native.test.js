@@ -171,6 +171,27 @@ describe('transaction()', () => {
     await session.close();
   });
 
+  test('rolls back after a deferred foreign-key COMMIT failure and restores autocommit', async () => {
+    const data = new Data({ name: 'failed-commit', dialect: 'sqlite', file: fixture() });
+    await data.open();
+    data.raw.run('PRAGMA foreign_keys = ON');
+    await data.native.run('CREATE TABLE parent (id INTEGER PRIMARY KEY)');
+    await data.native.run(
+      'CREATE TABLE child (parent_id INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED)',
+    );
+
+    const error = await captureRejection(() =>
+      data.native.transaction(async (tx) => {
+        await tx.run('INSERT INTO child (parent_id) VALUES (?)', [1]);
+      }),
+    );
+    expect(error).toBeInstanceOf(DataError);
+    expect(error.code).toBe('invalid_data');
+    expect(data.raw.inTransaction).toBe(false);
+    await expect(data.native.run('VACUUM')).resolves.toBeUndefined();
+    await data.close();
+  });
+
   test('all three tx methods are stale immediately after the transaction commits (P0-2)', async () => {
     const session = await openSqliteSession({ name: 'stale', dialect: 'sqlite', file: fixture() });
     let capturedTx;
@@ -342,12 +363,14 @@ describe('top-level query()/run() are autocommit, not implicitly transactional (
 });
 
 describe('error normalization is consistent across query(), run() and transaction() (INC-5 prerequisite)', () => {
-  test('the same bad SQL maps to the same DataError code through all three entry points', async () => {
+  test('a missing table maps to invalid_data with a codeless driver cause and leaves data unchanged through all entry points', async () => {
     const session = await openSqliteSession({
       name: 'consistency',
       dialect: 'sqlite',
       file: fixture(),
     });
+    await session.native.run('CREATE TABLE t (id TEXT)');
+    await session.native.run('INSERT INTO t (id) VALUES (?)', ['kept']);
     const badSql = 'SELECT * FROM this_table_does_not_exist';
 
     const fromQuery = await captureRejection(() => session.native.query(badSql));
@@ -360,7 +383,9 @@ describe('error normalization is consistent across query(), run() and transactio
       expect(error).toBeInstanceOf(DataError);
       expect(error.code).toBe('invalid_data');
       expect(error.cause).toBeInstanceOf(Error);
+      expect(error.cause.code).toBeUndefined();
     }
+    expect(await session.native.query('SELECT * FROM t')).toEqual([{ id: 'kept' }]);
     await session.close();
   });
 });
@@ -386,6 +411,7 @@ describe('three categories of bad SQL, per entry point, leave data unchanged (P1
 
     const errors = await rejectionsThroughAllEntryPoints(session, 'not valid sql');
     for (const error of Object.values(errors)) {
+      expect(error).toBeInstanceOf(DataError);
       expect(error.code).toBe('invalid_data');
       expect(error.cause).toBeInstanceOf(Error);
       expect(error.cause.code).toBeUndefined();
@@ -406,6 +432,7 @@ describe('three categories of bad SQL, per entry point, leave data unchanged (P1
 
     const errors = await rejectionsThroughAllEntryPoints(session, badSql);
     for (const error of Object.values(errors)) {
+      expect(error).toBeInstanceOf(DataError);
       expect(error.code).toBe('invalid_data');
       expect(error.cause).toBeInstanceOf(Error);
       expect(error.cause.code).toBe('SQLITE_CONSTRAINT_DATATYPE');
@@ -426,8 +453,10 @@ describe('three categories of bad SQL, per entry point, leave data unchanged (P1
 
     const errors = await rejectionsThroughAllEntryPoints(session, badSql);
     for (const error of Object.values(errors)) {
+      expect(error).toBeInstanceOf(DataError);
       expect(error.code).toBe('unique_violation');
       expect(error.cause).toBeInstanceOf(Error);
+      expect(error.cause.code).toBe('SQLITE_CONSTRAINT_PRIMARYKEY');
     }
     expect(await session.native.query('SELECT * FROM t')).toEqual([{ id: 'dup' }]);
     await session.close();

@@ -91,6 +91,7 @@ class SqliteTransactionOwner {
   #database: Database;
   #queue: Promise<void> = Promise.resolve();
   #reentrancy = new AsyncLocalStorage<symbol>();
+  #unusable: DataError | undefined;
 
   constructor(database: Database) {
     this.#database = database;
@@ -120,6 +121,7 @@ class SqliteTransactionOwner {
   }
 
   async #schedule<T>(operation: TransactionOperation<T>, transactional: boolean): Promise<T> {
+    if (this.#unusable !== undefined) throw this.#unusable;
     if (this.#reentrancy.getStore() !== undefined) {
       throw new DataError('invalid_data', 'nested SQLite transactions are not supported');
     }
@@ -165,11 +167,24 @@ class SqliteTransactionOwner {
       result = await operation(transaction);
     } catch (operationError) {
       this.#activeToken = undefined;
-      this.#rollback();
+      const rollbackError = this.#rollback();
+      if (rollbackError !== undefined) throw rollbackError;
       throw operationError;
     }
     this.#activeToken = undefined;
-    this.#runOwnerStatement('COMMIT');
+    try {
+      this.#runOwnerStatement('COMMIT');
+    } catch (commitError) {
+      const rollbackError = this.#rollback();
+      if (rollbackError !== undefined) {
+        throw new DataError(
+          'invalid_data',
+          `SQLite COMMIT failed and ROLLBACK cleanup failed: ${String(commitError)}`,
+          { cause: rollbackError.cause },
+        );
+      }
+      throw commitError;
+    }
     return result;
   }
 
@@ -208,16 +223,24 @@ class SqliteTransactionOwner {
     if (this.#activeToken !== token) throw new DataError('invalid_data', INACTIVE);
   }
 
-  /** Rolls back after `operation` rejects. The callback's own error always survives by identity
-   *  (see `#execute()`); a rollback failure is only recorded here, never thrown in its place - the
-   *  connection state may be unknown afterward, but the caller's own error is still the one that
-   *  matters. Not part of the public contract - a caller handed a `SqliteTransaction` has no way to
-   *  reach the owner behind it, so only `#execute()` can ever roll back. */
-  #rollback(): void {
+  /** Rolls back after a callback or COMMIT failure. A failed rollback leaves the connection's
+   *  transaction state unknown, so it is normalized and permanently rejects future owner work
+   *  instead of merely logging and letting later statements inherit that unknown state. */
+  #rollback(): DataError | undefined {
     try {
       this.#database.run('ROLLBACK');
+      return undefined;
     } catch (rollbackError) {
-      console.warn('data-next: sqlite ROLLBACK failed; connection state is unknown', rollbackError);
+      const error =
+        rollbackError instanceof DataError
+          ? rollbackError
+          : rollbackError instanceof SQLiteError
+            ? sqliteError(rollbackError)
+            : new DataError('invalid_data', 'SQLite ROLLBACK cleanup failed', {
+                cause: rollbackError,
+              });
+      this.#unusable = error;
+      return error;
     }
   }
 }

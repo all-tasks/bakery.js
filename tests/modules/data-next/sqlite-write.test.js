@@ -34,6 +34,15 @@ function captureDriverError(run) {
   return undefined;
 }
 
+async function captureRejection(run) {
+  try {
+    await run();
+  } catch (error) {
+    return error;
+  }
+  throw new Error('expected the operation to reject');
+}
+
 function spawnRaceWorker(file, gate, scenario, role) {
   return new Worker(RACE_WORKER, { workerData: { file, gate, role, scenario } });
 }
@@ -305,27 +314,35 @@ describe('sqlite ModelStore write slice', () => {
     expect(calls).toEqual(['BEGIN IMMEDIATE', 'BEGIN IMMEDIATE', 'COMMIT']);
   });
 
-  test('keeps the callback error and clears the handle when ROLLBACK fails', async () => {
+  test('normalizes a driver ROLLBACK failure and marks the owner unavailable', async () => {
+    const session = await openSqliteSession({ name: 'rollback-driver-error', dialect: 'sqlite' });
+    const rollbackError = captureDriverError(() => session.raw.run('not valid sql'));
+    expect(rollbackError).toBeInstanceOf(Error);
+    await session.close();
+
     const calls = [];
     const owner = new SqliteTransactionOwner({
       run(sql) {
         calls.push(sql);
-        if (sql === 'ROLLBACK') throw new Error('rollback failed');
+        if (sql === 'ROLLBACK') throw rollbackError;
       },
     });
     let handle;
 
-    await expect(
+    const error = await captureRejection(() =>
       owner.run((transaction) => {
         handle = transaction;
         throw new Error('callback failed');
       }),
-    ).rejects.toThrow('callback failed');
+    );
 
+    expect(error).toBeInstanceOf(DataError);
+    expect(error.code).toBe('invalid_data');
+    expect(error.cause).toBe(rollbackError);
     expect(calls).toEqual(['BEGIN IMMEDIATE', 'ROLLBACK']);
     expect(() => handle.query('SELECT 1 AS value')).toThrow(/no longer active/);
-    await expect(owner.run(() => undefined)).resolves.toBeUndefined();
-    expect(calls).toEqual(['BEGIN IMMEDIATE', 'ROLLBACK', 'BEGIN IMMEDIATE', 'COMMIT']);
+    await expect(owner.run(() => undefined)).rejects.toBe(error);
+    expect(calls).toEqual(['BEGIN IMMEDIATE', 'ROLLBACK']);
   });
 
   test('routes model writes through the owner the session already injected', async () => {

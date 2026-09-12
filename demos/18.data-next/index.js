@@ -19,12 +19,15 @@ const data = new Data({ name: 'demo', dialect: 'sqlite', file: ':memory:' });
 console.info(`constructed: state="${data.state}" (no connection opened yet)`);
 
 console.info('--- calling native before open() is rejected ---');
+let nativeBeforeOpenThrew = false;
 try {
   data.native;
 } catch (error) {
+  nativeBeforeOpenThrew = true;
   if (!(error instanceof DataError) || error.code !== 'not_connected') throw error;
   console.info(`rejected as expected: ${error instanceof DataError} (${error.code})`);
 }
+assert(nativeBeforeOpenThrew, 'expected native access before open() to throw');
 
 console.info('--- model() is synchronous and works before open() ---');
 data.model('post', {
@@ -72,6 +75,7 @@ console.info(`row count after commit: ${rowsAfterCommit.length}`);
 
 console.info('--- managed native transaction(): rolls back when the callback throws ---');
 const rollbackSentinel = new Error('deliberate failure to demonstrate rollback');
+let rollbackThrew = false;
 try {
   await data.native.transaction(async (tx) => {
     await tx.run('INSERT INTO post (id, title, published) VALUES (?, ?, ?)', [
@@ -82,22 +86,27 @@ try {
     throw rollbackSentinel;
   });
 } catch (error) {
+  rollbackThrew = true;
   if (error !== rollbackSentinel) throw error;
   console.info(
     `transaction rejected as expected, error passed through unchanged: ${error.message}`,
   );
 }
+assert(rollbackThrew, 'expected rollback demonstration transaction to reject');
 const rowsAfterRollback = await data.native.query('SELECT * FROM post');
 assert(rowsAfterRollback.length === 2, 'expected rollback to preserve two rows');
 console.info(`row count after rollback (unchanged): ${rowsAfterRollback.length}`);
 
 console.info('--- declaring the same model twice throws synchronously ---');
+let duplicateModelThrew = false;
 try {
   data.model('post', { fields: { title: 'string' } });
 } catch (error) {
+  duplicateModelThrew = true;
   if (!(error instanceof TypeError)) throw error;
   console.info(`rejected as expected: ${error instanceof TypeError}`);
 }
+assert(duplicateModelThrew, 'expected duplicate model declaration to throw');
 
 console.info('--- data.raw: the final read-only escape hatch (bun:sqlite Database) ---');
 const rawCount = data.raw.query('SELECT COUNT(*) AS count FROM post').get();
