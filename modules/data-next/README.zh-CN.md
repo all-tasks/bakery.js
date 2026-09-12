@@ -49,8 +49,9 @@ PostgreSQL 与 MongoDB 已声明但尚未实现），拥有显式、可 await �
 - `data.native.transaction(fn)`（SQLite）—— 在一个真实事务中运行 `fn`。`fn` 会收到绑定该事务的
   自有 `tx`（形状与 `query`/`run`/`transaction` 相同）；需要落在事务内的语句要用 `tx`，而不是
   外层的 `data.native`。只有 `fn` 返回的 promise settle 后才提交 —— 包括在某次 `await` 之后才
-  抛错的情况 —— 任何拒绝都会回滚整个事务，并把 `fn` 自己的错误**原样**重新抛出（不吞错、不改写
-  成 `DataError`）。事务一旦 settle，`tx` 立即失效 —— 之后再对留存的 `tx` 引用调用
+  抛错的情况 —— 任何拒绝都会回滚整个事务。若 ROLLBACK 清理成功，`fn` 自己的错误会**原样**重新
+  抛出（不吞错、不改写成 `DataError`）；若 ROLLBACK 清理本身失败，事务则拒绝并返回其归一化的
+  `DataError`，同时保留 driver error 作为 `cause`。事务一旦 settle，`tx` 立即失效 —— 之后再对留存的 `tx` 引用调用
   `query()`、`run()` 或 `transaction()` 都会抛出 `DataError('invalid_data')`。嵌套 —— 无论是通过
   `tx` 还是从 `fn` 内部再次触达
   `data.native` 发起的第二次 `transaction()` 调用 —— 都会与嵌套的 model 写入一样被拒绝
@@ -75,7 +76,8 @@ SQL 与 model 写入能够安全交织的原因。
 - 驱动拒绝的其它一切 —— 包括 SQLite 完全不带 `code` 报告的纯语法错误 —— 映射为
   `DataError('invalid_data')`，原始错误作为 `cause`。
 - 非驱动错误（同步校验产生的 `TypeError`、失效句柄的 `DataError`，或 `transaction()` 中 `fn`
-  自己抛出的错误）永远不会被这套映射触碰，会原样到达调用方。
+  自己抛出的错误）在 ROLLBACK 清理成功时不会被这套映射触碰，会原样到达调用方。若 ROLLBACK
+  清理失败，其归一化的 `DataError` 优先返回，并保留 driver error 作为 `cause`。
 
 尚未实现：
 
@@ -121,7 +123,7 @@ await data.native.query('SELECT * FROM post_row'); // [{ id: 'p1', title: 'Hello
 
 await data.native.transaction(async (tx) => {
   await tx.run('INSERT INTO post_row (id, title) VALUES (?, ?)', ['p2', 'Committed']);
-}); // 提交；若回调抛错则回滚并原样重新抛出回调自己的错误
+}); // 提交；清理成功时回调错误保持 identity；清理失败则返回 DataError
 
 await data.native.run('VACUUM'); // 顶层 native 语句使用 SQLite autocommit
 

@@ -56,8 +56,10 @@ Available now:
   `tx` (the same `query`/`run`/`transaction` shape) bound to that transaction; use `tx`, not the
   outer `data.native`, for statements that must land inside it. The transaction commits only after
   `fn`'s returned promise settles; any rejection - including one thrown after an `await` - rolls
-  the whole transaction back and rethrows `fn`'s own error **unchanged** (never swallowed, never
-  rewritten to a `DataError`). `tx` becomes stale the instant the transaction settles - any further
+  the whole transaction back. When ROLLBACK cleanup succeeds, `fn`'s own error is rethrown
+  **unchanged** (never swallowed or rewritten to a `DataError`); if ROLLBACK cleanup itself fails,
+  the transaction instead rejects with its normalized `DataError`, preserving the driver error as
+  `cause`. `tx` becomes stale the instant the transaction settles - any further
   `query()`, `run()`, or `transaction()` call on a `tx` reference kept past that point throws
   `DataError('invalid_data')`. Nesting - a
   second `transaction()` call made from inside `fn`, whether through `tx` or by reaching back into
@@ -86,7 +88,8 @@ matter which entry point ran it:
   `code` at all - maps to `DataError('invalid_data')` with the original error as `cause`.
 - A non-driver error (a synchronous validation `TypeError`, a stale-handle `DataError`, or `fn`'s
   own thrown error inside `transaction()`) is never touched by this mapping and reaches the caller
-  exactly as thrown.
+  exactly as thrown when ROLLBACK cleanup succeeds. If ROLLBACK cleanup fails, its normalized
+  `DataError` takes precedence and preserves the driver error as `cause`.
 
 Not implemented yet:
 
@@ -134,7 +137,7 @@ await data.native.query('SELECT * FROM post_row'); // [{ id: 'p1', title: 'Hello
 
 await data.native.transaction(async (tx) => {
   await tx.run('INSERT INTO post_row (id, title) VALUES (?, ?)', ['p2', 'Committed']);
-}); // commits; a callback that throws rolls back and rethrows its own error unchanged
+}); // commits; callback errors keep identity after successful cleanup; failed cleanup returns DataError
 
 await data.native.run('VACUUM'); // top-level native statements use SQLite autocommit
 

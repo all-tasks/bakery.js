@@ -99,7 +99,8 @@ class SqliteTransactionOwner {
 
   /** Runs `operation` in one `BEGIN IMMEDIATE` transaction. It commits only after the operation
    *  settles; any rejection - including one raised after an `await` - rolls the whole transaction
-   *  back and is rethrown by identity, never renormalized (see `#execute()`). Every handle created
+   *  back. If cleanup succeeds, the callback error is rethrown by identity; if ROLLBACK cleanup
+   *  fails, its normalized `DataError` is thrown instead (see `#execute()`). Every handle created
    *  here is invalid once this promise settles.
    *
    *  A call made from outside any currently-running `operation` (a separate `Data.create()` call
@@ -126,11 +127,12 @@ class SqliteTransactionOwner {
       throw new DataError('invalid_data', 'nested SQLite transactions are not supported');
     }
     const token = Symbol('sqlite transaction');
-    const turn = this.#queue.then(() =>
-      this.#reentrancy.run(token, () =>
+    const turn = this.#queue.then(() => {
+      if (this.#unusable !== undefined) throw this.#unusable;
+      return this.#reentrancy.run(token, () =>
         transactional ? this.#execute(token, operation) : this.#executeAutocommit(token, operation),
-      ),
-    );
+      );
+    });
     this.#queue = turn.then(
       () => undefined,
       () => undefined,
@@ -155,9 +157,9 @@ class SqliteTransactionOwner {
   /** `BEGIN IMMEDIATE`/`COMMIT` are this owner's own driver operations, so their failures are
    *  normalized through `sqliteError()` here - the same judgment `#runOwnerStatement()` makes.
    *  `operation`'s rejection is a different thing entirely: it is caught only to trigger a
-   *  rollback, then rethrown by strict identity, regardless of what kind of error it is (including
-   *  a `SQLiteError` the callback raised itself) - see transaction.ts's header and native.ts's
-   *  header for the "callback errors pass through unchanged" contract this keeps. */
+   *  rollback. If cleanup succeeds, it is rethrown by strict identity regardless of its type,
+   *  including a `SQLiteError` the callback raised itself. A failed ROLLBACK instead returns its
+   *  normalized `DataError` with the driver error as its cause. */
   async #execute<T>(token: symbol, operation: TransactionOperation<T>): Promise<T> {
     this.#runOwnerStatement('BEGIN IMMEDIATE');
     this.#activeToken = token;

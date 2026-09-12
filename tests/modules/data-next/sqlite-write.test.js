@@ -345,6 +345,50 @@ describe('sqlite ModelStore write slice', () => {
     expect(calls).toEqual(['BEGIN IMMEDIATE', 'ROLLBACK']);
   });
 
+  test('rejects autocommit work queued before a failed ROLLBACK without touching the driver', async () => {
+    const session = await openSqliteSession({
+      name: 'queued-rollback-driver-error',
+      dialect: 'sqlite',
+    });
+    const rollbackError = captureDriverError(() => session.raw.run('not valid sql'));
+    expect(rollbackError).toBeInstanceOf(Error);
+    await session.close();
+
+    const calls = [];
+    let begin;
+    let release;
+    const started = new Promise((resolve) => {
+      begin = resolve;
+    });
+    const blocked = new Promise((resolve) => {
+      release = resolve;
+    });
+    const owner = new SqliteTransactionOwner({
+      run(sql) {
+        calls.push(sql);
+        if (sql === 'ROLLBACK') throw rollbackError;
+      },
+    });
+    const first = owner.run(async () => {
+      begin();
+      await blocked;
+      throw new Error('callback failed');
+    });
+    const queued = owner.runAutocommit(() => {
+      calls.push('PREQUEUED_OPERATION_RAN');
+    });
+
+    await started;
+    release();
+    const error = await captureRejection(() => first);
+
+    expect(error).toBeInstanceOf(DataError);
+    expect(error.code).toBe('invalid_data');
+    expect(error.cause).toBe(rollbackError);
+    await expect(queued).rejects.toBe(error);
+    expect(calls).toEqual(['BEGIN IMMEDIATE', 'ROLLBACK']);
+  });
+
   test('routes model writes through the owner the session already injected', async () => {
     const session = await openSqliteSession({ name: 'test', dialect: 'sqlite', file: fixture() });
     const store = session.bindModel(postDefinition());
