@@ -4,6 +4,7 @@ import { DataError } from '../../errors.js';
 import type { FieldMeta, NormalizedModelDefinition, SchemaReport } from '../../internal/ports.js';
 import { sqliteError } from './errors.js';
 import { quoteIdentifier } from './sql.js';
+import type { SqliteTransactionOwner } from './transaction.js';
 
 interface ColumnInfo {
   readonly name: string;
@@ -142,21 +143,20 @@ function warnings(
     .map((index) => `extra index "${index.name}"`);
   return [...extraColumns, ...extraIndexes];
 }
-function createSchema(database: Database, definition: NormalizedModelDefinition): void {
-  database.run('SAVEPOINT data_next_schema');
-  try {
+function createSchema(
+  database: Database,
+  definition: NormalizedModelDefinition,
+  transactions: SqliteTransactionOwner,
+): void {
+  transactions.savepoint('data_next_schema', () => {
     database.run(tableSql(definition));
     createIndexes(database, definition);
-    database.run('RELEASE SAVEPOINT data_next_schema');
-  } catch (error) {
-    database.run('ROLLBACK TO SAVEPOINT data_next_schema');
-    database.run('RELEASE SAVEPOINT data_next_schema');
-    throw error;
-  }
+  });
 }
 async function ensure(
   database: Database,
   definition: NormalizedModelDefinition,
+  transactions: SqliteTransactionOwner,
 ): Promise<SchemaReport> {
   try {
     const present = database
@@ -165,7 +165,7 @@ async function ensure(
       )
       .get('table', definition.storage);
     if (!present) {
-      createSchema(database, definition);
+      createSchema(database, definition, transactions);
       return { ok: true, warnings: [] };
     }
     const indexes = validateIndexes(database, definition);

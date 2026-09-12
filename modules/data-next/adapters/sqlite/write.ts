@@ -1,5 +1,6 @@
-import type { Database, SQLQueryBindings } from 'bun:sqlite';
+import type { SQLQueryBindings } from 'bun:sqlite';
 
+import { DataError } from '../../errors.js';
 import type {
   NormalizedModelDefinition,
   PortableRow,
@@ -7,10 +8,13 @@ import type {
   UpdateOutcome,
   WritePort,
 } from '../../internal/ports.js';
+import { SYSTEM_FIELD_NAMES } from '../../types.js';
 import { decodeRow, encodeValue } from './codec.js';
 import { sqliteError } from './errors.js';
 import { quoteIdentifier } from './sql.js';
 import type { SqliteTransactionOwner } from './transaction.js';
+
+const SYSTEM_FIELD_NAME_SET: ReadonlySet<string> = new Set(SYSTEM_FIELD_NAMES);
 
 function exactRevision(value: unknown, label: string): number {
   if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
@@ -33,9 +37,26 @@ function buildInsert(definition: NormalizedModelDefinition, row: PortableRow) {
   };
 }
 
+/** Guards against the write path silently trusting `command.changes`: an unknown key would build a
+ *  broken `UPDATE` (`field.isArray` throws deep inside `encodeValue`), and a system-field key
+ *  (`id`, `revision`, `createdAt`, `updatedAt`) would let a caller hijack the primary key or forge a
+ *  revision instead of `updateById()`'s own bookkeeping owning them. */
+function assertUsableChange(definition: NormalizedModelDefinition, name: string): void {
+  if (!Object.hasOwn(definition.fields, name)) {
+    throw new DataError('invalid_data', `update changes reference an unknown field "${name}"`);
+  }
+  if (SYSTEM_FIELD_NAME_SET.has(name)) {
+    throw new DataError(
+      'invalid_data',
+      `update changes cannot set the system field "${name}" directly`,
+    );
+  }
+}
+
 function buildUpdate(definition: NormalizedModelDefinition, command: UpdateCommand) {
   const changes = Object.entries(command.changes);
   const fields = definition.fields;
+  for (const [name] of changes) assertUsableChange(definition, name);
   const assignments = changes.map(([name]) => `${quoteIdentifier(name)} = ?`);
   const params: SQLQueryBindings[] = changes.map(([name, value]) =>
     encodeValue(fields[name], value),
@@ -55,18 +76,17 @@ function buildUpdate(definition: NormalizedModelDefinition, command: UpdateComma
 }
 
 function buildWritePort(
-  database: Database,
   definition: NormalizedModelDefinition,
   transactions: SqliteTransactionOwner,
 ): WritePort {
   return {
     async insert(row: PortableRow): Promise<PortableRow> {
       try {
-        return await transactions.run(() => {
+        return await transactions.run((transaction) => {
           exactRevision(row.revision, 'revision');
           const statement = buildInsert(definition, row);
-          const inserted = database
-            .query<Record<string, unknown>, SQLQueryBindings[]>(statement.sql)
+          const inserted = transaction
+            .query<Record<string, unknown>>(statement.sql)
             .get(...statement.params);
           if (!inserted) throw new Error('SQLite insert did not return a row');
           return decode(definition, inserted);
@@ -77,10 +97,10 @@ function buildWritePort(
     },
     async updateById(command: UpdateCommand): Promise<UpdateOutcome> {
       try {
-        return await transactions.run(() => {
+        return await transactions.run((transaction) => {
           const statement = buildUpdate(definition, command);
-          const updated = database
-            .query<Record<string, unknown>, SQLQueryBindings[]>(statement.sql)
+          const updated = transaction
+            .query<Record<string, unknown>>(statement.sql)
             .get(...statement.params);
           if (updated) return { kind: 'updated' as const, row: decode(definition, updated) };
           return command.expectedRevision === undefined
@@ -93,9 +113,9 @@ function buildWritePort(
     },
     async removeById(id: string): Promise<boolean> {
       try {
-        return await transactions.run(() => {
-          const removed = database
-            .query<Record<string, unknown>, [string]>(
+        return await transactions.run((transaction) => {
+          const removed = transaction
+            .query<Record<string, unknown>>(
               `DELETE FROM ${quoteIdentifier(definition.storage)} WHERE ${quoteIdentifier('id')} = ? RETURNING ${quoteIdentifier('id')}`,
             )
             .get(id);

@@ -343,6 +343,101 @@ describe('sqlite ModelStore write slice', () => {
     await session.close();
   });
 
+  test('keeps every row when N concurrent inserts race on one session', async () => {
+    const session = await openSqliteSession({ name: 'test', dialect: 'sqlite', file: fixture() });
+    const store = session.bindModel(postDefinition());
+    await store.prepare();
+    const ids = ['one', 'two', 'three', 'four', 'five'];
+
+    const rows = await Promise.all(ids.map((id) => store.insert(postRow(id, id))));
+
+    expect(rows.map((row) => row.id).sort()).toEqual([...ids].sort());
+    expect(await store.count({})).toBe(ids.length);
+    await session.close();
+  });
+
+  test('settles every outcome when concurrent updateById calls race on one session', async () => {
+    const session = await openSqliteSession({ name: 'test', dialect: 'sqlite', file: fixture() });
+    const store = session.bindModel(postDefinition());
+    await store.prepare();
+    const ids = ['one', 'two', 'three'];
+    await Promise.all(ids.map((id) => store.insert(postRow(id, id))));
+
+    const outcomes = await Promise.all(
+      ids.map((id) => store.updateById({ id, changes: { title: `updated ${id}` }, updatedAt: 2 })),
+    );
+
+    expect(outcomes.every((outcome) => outcome.kind === 'updated')).toBe(true);
+    expect(outcomes.map((outcome) => outcome.row.revision)).toEqual(ids.map(() => 2));
+    const rows = await store.find({});
+    expect(rows.every((row) => row.revision === 2)).toBe(true);
+    await session.close();
+  });
+
+  test('queues two concurrently-started owner.run() calls instead of nesting them', async () => {
+    const session = await openSqliteSession({ name: 'test', dialect: 'sqlite', file: fixture() });
+    const owner = session.transactionOwner();
+    const store = session.bindModel(postDefinition());
+    await store.prepare();
+    const order = [];
+
+    const first = owner.run(async (transaction) => {
+      order.push('first-begin');
+      transaction.run(INSERT_POST, ['one', 1, 1, 1, 'One', 1, '[]']);
+      await Promise.resolve();
+      order.push('first-end');
+    });
+    const second = owner.run(async (transaction) => {
+      order.push('second-begin');
+      transaction.run(INSERT_POST, ['two', 1, 1, 1, 'Two', 1, '[]']);
+      order.push('second-end');
+    });
+
+    await expect(Promise.all([first, second])).resolves.toBeDefined();
+    // Both calls were issued before either had a chance to run - a nested-transaction misdetection
+    // would have rejected `second` immediately instead of letting it queue behind `first`.
+    expect(order).toEqual(['first-begin', 'first-end', 'second-begin', 'second-end']);
+    await session.close();
+  });
+
+  test('still rejects a callback that re-enters run() after its own await', async () => {
+    const session = await openSqliteSession({ name: 'test', dialect: 'sqlite', file: fixture() });
+    const owner = session.transactionOwner();
+
+    await expect(
+      owner.run(async () => {
+        await Promise.resolve();
+        return owner.run(() => undefined);
+      }),
+    ).rejects.toThrow(/nested SQLite transactions/);
+    await session.close();
+  });
+
+  test('maps a syntax error inside an owner transaction to a DataError, not a raw SQLiteError', async () => {
+    const session = await openSqliteSession({ name: 'test', dialect: 'sqlite', file: fixture() });
+    const owner = session.transactionOwner();
+
+    await expect(
+      owner.run((transaction) => transaction.run('not valid sql')),
+    ).rejects.toMatchObject({ code: 'invalid_data', cause: expect.any(Error) });
+    await expect(
+      owner.run((transaction) => transaction.run('SELECT * FROM no_such_table')),
+    ).rejects.toMatchObject({ code: 'invalid_data', cause: expect.any(Error) });
+    await session.close();
+  });
+
+  test('runs schema setup inside a savepoint owned by the transaction owner', async () => {
+    const session = await openSqliteSession({ name: 'test', dialect: 'sqlite', file: fixture() });
+    const owner = session.transactionOwner();
+    const store = session.bindModel(postDefinition());
+
+    const report = await owner.run(async () => store.prepare());
+
+    expect(report).toEqual({ ok: true, warnings: [] });
+    await expect(store.insert(postRow('one'))).resolves.toEqual(postRow('one'));
+    await session.close();
+  });
+
   test(
     'settles a real two-connection write race on one row',
     async () => {
@@ -422,4 +517,74 @@ describe('sqlite ModelStore write slice', () => {
     },
     RACE_TIMEOUT,
   );
+});
+
+describe('sqlite ModelStore write-key validation', () => {
+  test('rejects an unknown update key instead of building a broken UPDATE', async () => {
+    const session = await openSqliteSession({ name: 'test', dialect: 'sqlite', file: fixture() });
+    const store = session.bindModel(postDefinition());
+    await store.prepare();
+    await store.insert(postRow('one'));
+
+    await expect(
+      store.updateById({ id: 'one', changes: { bogus: 'x' }, updatedAt: 2 }),
+    ).rejects.toMatchObject({
+      code: 'invalid_data',
+      message: expect.stringContaining('unknown field "bogus"'),
+    });
+    expect(await store.find({ where: { id: 'one' } })).toEqual([postRow('one')]);
+    await session.close();
+  });
+
+  test('rejects updates that try to set a system field directly', async () => {
+    const session = await openSqliteSession({ name: 'test', dialect: 'sqlite', file: fixture() });
+    const store = session.bindModel(postDefinition());
+    await store.prepare();
+    await store.insert(postRow('one'));
+
+    const attempts = {
+      id: 'hijack',
+      revision: 99,
+      createdAt: 99,
+      updatedAt: 99,
+    };
+    for (const [name, value] of Object.entries(attempts)) {
+      await expect(
+        store.updateById({ id: 'one', changes: { [name]: value }, updatedAt: 2 }),
+      ).rejects.toMatchObject({
+        code: 'invalid_data',
+        message: expect.stringContaining(`system field "${name}"`),
+      });
+    }
+    // Neither the primary key nor any other system field moved: none of the rejected attempts
+    // partially applied.
+    expect(await store.find({ where: { id: 'one' } })).toEqual([postRow('one')]);
+    await session.close();
+  });
+
+  test('rejects update keys that only exist on the prototype chain', async () => {
+    const session = await openSqliteSession({ name: 'test', dialect: 'sqlite', file: fixture() });
+    const store = session.bindModel(postDefinition());
+    await store.prepare();
+    await store.insert(postRow('one'));
+
+    await expect(
+      store.updateById({ id: 'one', changes: { toString: 'x' }, updatedAt: 2 }),
+    ).rejects.toMatchObject({
+      code: 'invalid_data',
+      message: expect.stringContaining('unknown field "toString"'),
+    });
+
+    // `JSON.parse` (unlike an object literal) makes `__proto__` a genuine own property, matching
+    // how an attacker-controlled JSON body would actually reach `changes`.
+    const changes = JSON.parse('{"__proto__":"hijack"}');
+    expect(Object.hasOwn(changes, '__proto__')).toBe(true);
+    await expect(store.updateById({ id: 'one', changes, updatedAt: 2 })).rejects.toMatchObject({
+      code: 'invalid_data',
+      message: expect.stringContaining('unknown field "__proto__"'),
+    });
+
+    expect(await store.find({ where: { id: 'one' } })).toEqual([postRow('one')]);
+    await session.close();
+  });
 });

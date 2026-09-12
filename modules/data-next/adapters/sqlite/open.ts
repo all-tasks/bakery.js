@@ -56,9 +56,9 @@ function buildStore(
   transactions: SqliteTransactionOwner,
 ): ModelStore {
   const read = buildReadPort(database, definition);
-  const write = buildWritePort(database, definition, transactions);
+  const write = buildWritePort(definition, transactions);
   return Object.freeze({
-    prepare: () => ensure(database, definition),
+    prepare: () => ensure(database, definition, transactions),
     async find(query: unknown) {
       return read.find(resolveQuery(definition, query));
     },
