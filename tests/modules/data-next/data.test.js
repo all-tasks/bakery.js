@@ -13,8 +13,8 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import Data, { DataError } from '../../../modules/data-next/index.js';
+import Model from '../../../modules/data-next/internal/model.js';
 import { setOpenerForTesting } from '../../../modules/data-next/internal/openers.js';
-import Model from '../../../modules/data-next/Model.js';
 
 describe('Data - construction is zero I/O', () => {
   test('constructing with a valid sqlite config does not open anything', () => {

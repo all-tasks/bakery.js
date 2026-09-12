@@ -27,7 +27,11 @@ function isObject(value: unknown): value is Readonly<Record<string, unknown>> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function isJsonObject(value: unknown): value is Readonly<Record<string, unknown>> {
+// Excludes `Date`, `Map`, `Set`, and other class instances, not just arrays: their own enumerable
+// keys (often none at all) make them silently behave like an empty `{}` once destructured with
+// `Object.keys`/`Object.entries`, which would let a malformed query/where/orderBy shape slip past
+// this synchronous gate and fail later as an async I/O error instead.
+function isPlainObject(value: unknown): value is Readonly<Record<string, unknown>> {
   if (!isObject(value)) return false;
   const prototype = Object.getPrototypeOf(value);
   return prototype === Object.prototype || prototype === null;
@@ -47,7 +51,7 @@ function isJson(value: unknown): value is JsonValue {
   if (value === null || typeof value === 'string' || typeof value === 'boolean') return true;
   if (typeof value === 'number') return Number.isFinite(value);
   if (Array.isArray(value)) return isDenseArray(value) && value.every(isJson);
-  return isJsonObject(value) && Object.values(value).every(isJson);
+  return isPlainObject(value) && Object.values(value).every(isJson);
 }
 
 function isStringArray(value: readonly unknown[]): boolean {
@@ -111,7 +115,7 @@ function resolveCondition(meta: FieldMeta, value: unknown): WhereCondition {
 }
 
 function resolveWhere(definition: NormalizedModelDefinition, where: unknown): WhereClause {
-  if (!isObject(where)) invalid('where must be an object');
+  if (!isPlainObject(where)) invalid('where must be a plain object');
   return Object.freeze(
     Object.entries(where).map(([name, value]) =>
       resolveCondition(metaFor(definition, name), value),
@@ -120,7 +124,7 @@ function resolveWhere(definition: NormalizedModelDefinition, where: unknown): Wh
 }
 
 function resolveOrderBy(definition: NormalizedModelDefinition, value: unknown) {
-  if (!isObject(value)) invalid('orderBy must be an object');
+  if (!isPlainObject(value)) invalid('orderBy must be a plain object');
   return Object.freeze(
     Object.entries(value).map(([field, direction]) => {
       metaFor(definition, field);
@@ -153,7 +157,7 @@ function resolveOffset(value: unknown): number | undefined {
 }
 
 function resolveQuery(definition: NormalizedModelDefinition, query: unknown): ResolvedQuery {
-  if (!isObject(query)) invalid('query must be an object');
+  if (!isPlainObject(query)) invalid('query must be a plain object');
   for (const key of Object.keys(query)) {
     if (!['where', 'orderBy', 'limit', 'offset'].includes(key))
       invalid(`unknown query option "${key}"`);

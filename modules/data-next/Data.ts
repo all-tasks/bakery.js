@@ -13,10 +13,10 @@ import { createContextStep } from './internal/context.js';
 import { declareModel } from './internal/declaration.js';
 import { DataLifecycle } from './internal/lifecycle.js';
 import { ManagedSqlNative } from './internal/managedNative.js';
+import { createModel } from './internal/model.js';
 import { establishSession } from './internal/openers.js';
 import type { MongoNative, SqlNative } from './internal/ports.js';
 import type Model from './Model.js';
-import { createModel } from './Model.js';
 import type { DataConfig, FieldsDef, IndexDefinition } from './types.js';
 
 interface ModelDeclaration {

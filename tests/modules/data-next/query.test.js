@@ -78,6 +78,26 @@ describe('data-next query resolver', () => {
     expect(() => resolveQuery(definition(), { offset: 1.5 })).toThrow(TypeError);
   });
 
+  class Instance {
+    constructor() {
+      this.a = 1;
+    }
+  }
+
+  // A `Date`/class instance/`Map`'s own enumerable keys are typically empty (or, for a class
+  // instance, unrelated to the query DSL), so `Object.keys`/`Object.entries` on one silently
+  // behaves like `{}` - without a strict plain-object shape gate, this would sail past
+  // `resolveQuery`/`resolveWhere` as if it were an empty query and only fail later, once an
+  // adapter is reached, as an unrelated async `DataError`.
+  test('rejects a Date, class instance, or Map as the query/where/orderBy shape synchronously', () => {
+    for (const value of [new Date(), new Instance(), new Map()]) {
+      expect(() => resolveQuery(definition(), value)).toThrow(TypeError);
+      expect(() => resolveQuery(definition(), { where: value })).toThrow(TypeError);
+      expect(() => resolveQuery(definition(), { orderBy: value })).toThrow(TypeError);
+      expect(() => resolveWhere(definition(), value)).toThrow(TypeError);
+    }
+  });
+
   test('rejects sparse arrays in query values synchronously with TypeError', () => {
     const sparseIn = new Array(2);
     sparseIn[1] = true;

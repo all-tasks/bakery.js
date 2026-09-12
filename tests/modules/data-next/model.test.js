@@ -3,7 +3,7 @@ import { afterEach, describe, expect, test } from 'bun:test';
 import Data, { DataError } from '../../../modules/data-next/index.js';
 import { declareModel } from '../../../modules/data-next/internal/declaration.js';
 import { DataLifecycle } from '../../../modules/data-next/internal/lifecycle.js';
-import { createModel } from '../../../modules/data-next/Model.js';
+import { createModel } from '../../../modules/data-next/internal/model.js';
 
 const openData = async () => {
   const data = new Data({ name: 'data', dialect: 'sqlite', file: ':memory:' });
@@ -324,7 +324,18 @@ describe('data-next Model', () => {
       const before = await users.findById(id);
       const shape = { code, message: expect.stringMatching(messagePattern) };
       if (code === 'invalid_data') shape.cause = expect.any(TypeError);
-      await expect(users.updateById(id, patch, options)).rejects.toMatchObject(shape);
+      let rejection;
+      try {
+        await users.updateById(id, patch, options);
+        throw new Error('expected users.updateById() to reject');
+      } catch (error) {
+        rejection = error;
+      }
+      expect(rejection).toMatchObject(shape);
+      // `not_found`/`conflict` are business-rule outcomes, not argument mistakes wrapping a
+      // driver/parse error - `toMatchObject` above only checks the keys it lists, so it would
+      // silently accept a stray `cause` on those two codes unless checked explicitly here.
+      if (code !== 'invalid_data') expect(Object.hasOwn(rejection, 'cause')).toBe(false);
       expect(await users.findById(id)).toEqual(before);
     }
 
@@ -401,12 +412,14 @@ describe('data-next Model', () => {
     test('rejects updating a row that does not exist, changing nothing', async () => {
       const opened = await openData();
       data = opened.data;
-      const before = await opened.users.findMany({});
-      await expect(opened.users.updateById('missing', { active: false })).rejects.toMatchObject({
-        code: 'not_found',
-        message: expect.stringMatching(/was not_found/),
-      });
-      expect(await opened.users.findMany({})).toEqual(before);
+      await expectUpdateRejected(
+        opened.users,
+        'missing',
+        { active: false },
+        undefined,
+        'not_found',
+        /was not_found/,
+      );
     });
 
     test('rejects a stale revision as a conflict, leaving the row untouched', async () => {
@@ -458,6 +471,24 @@ describe('data-next Model', () => {
     expect(() => model.findOne({ where: { bogus: 'x' } })).toThrow(TypeError);
   });
 
+  test('rejects a Date, class instance, or Map as query/where/orderBy synchronously, before any I/O', () => {
+    class Instance {
+      constructor() {
+        this.a = 1;
+      }
+    }
+    const model = createModel(
+      declareModel('probe', { fields: { title: 'string' } }),
+      new DataLifecycle(),
+    );
+    for (const value of [new Date(), new Instance(), new Map()]) {
+      expect(() => model.findMany(value)).toThrow(TypeError);
+      expect(() => model.findMany({ where: value })).toThrow(TypeError);
+      expect(() => model.findMany({ orderBy: value })).toThrow(TypeError);
+      expect(() => model.findOne({ where: value })).toThrow(TypeError);
+    }
+  });
+
   test('rejects malformed update options (shape and revision) synchronously with TypeError', () => {
     const model = createModel(
       declareModel('probe', { fields: { name: 'string' } }),
@@ -467,6 +498,31 @@ describe('data-next Model', () => {
     expect(() => model.updateById('id', { name: 'x' }, { revision: -1 })).toThrow(TypeError);
     expect(() => model.updateById('id', { name: 'x' }, { bogus: 1 })).toThrow(TypeError);
     expect(() => model.updateById('id', { name: 'x' }, 'nope')).toThrow(TypeError);
+  });
+
+  test('rejects malformed update options with a precise message, synchronously, against a real row', async () => {
+    const opened = await openData();
+    data = opened.data;
+    const created = await opened.users.create({
+      name: 'one',
+      active: true,
+      tags: [],
+      meta: null,
+      score: null,
+    });
+    const before = await opened.users.findById(created.id);
+    const cases = [
+      [{ revision: 1.5 }, /revision must be a non-negative safe integer/],
+      [{ revision: -1 }, /revision must be a non-negative safe integer/],
+      [{ bogus: 1 }, /unknown update option/],
+      ['nope', /update options must be an object/],
+    ];
+    for (const [options, messagePattern] of cases) {
+      expect(() => opened.users.updateById(created.id, { name: 'two' }, options)).toThrow(
+        messagePattern,
+      );
+    }
+    expect(await opened.users.findById(created.id)).toEqual(before);
   });
 
   test('the public barrel does not export a constructible Model', async () => {
