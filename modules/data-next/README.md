@@ -172,9 +172,16 @@ bun demos/18.data-next/index.js
 - `close()` never throws for being called more than once; it is safe to call defensively (e.g. in a
   `finally` block) even if `open()` was never called.
 - Declaring a duplicate model name throws `TypeError` synchronously, from `data.model()` itself.
-- Invalid Model data rejects with `DataError('invalid_data')`. `updateById()` rejects missing rows
-  with `not_found`, and an unsuccessful expected revision with `conflict`; `deleteById()` instead
-  returns `false` for an absent row.
+- A malformed command argument - a bad `id`, `patch`/`options` shape, or a `where`/`orderBy`/
+  `limit`/`offset` mistake (unknown field, wrong operator, mistyped value, an out-of-range `limit`,
+  a negative `offset`, ...) - throws `TypeError` synchronously, before any Promise is created:
+  `findMany`/`findOne`/`findById` resolve the whole query DSL up front, against the model's already
+  in-memory field declarations, so there is nothing left to await before judging it. `limit`
+  defaults to `50` and must be between `1` and `200`; `offset` must be a non-negative integer.
+- Invalid Model *data* - a create/update payload's field values - rejects with
+  `DataError('invalid_data')` from the async I/O path, since that is judged against what a backend
+  ultimately stores. `updateById()` rejects missing rows with `not_found`, and an unsuccessful
+  expected revision with `conflict`; `deleteById()` instead returns `false` for an absent row.
 
 ### Internal SQLite where semantics
 

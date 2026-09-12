@@ -1,4 +1,3 @@
-import { DataError } from '../errors.js';
 import type {
   FieldMeta,
   JsonValue,
@@ -9,8 +8,19 @@ import type {
   WhereCondition,
 } from './ports.js';
 
-function invalid(cause: unknown): never {
-  throw new DataError('invalid_data', 'query is invalid', { cause });
+const DEFAULT_LIMIT = 50;
+const MIN_LIMIT = 1;
+const MAX_LIMIT = 200;
+
+// Query DSL mistakes - a malformed `where`/`orderBy`/`limit`/`offset` shape, an unknown field
+// name, or a value that doesn't match a field's declared type - are the caller's own argument
+// mistake, exactly like a malformed `id` or `patch`: the field metadata needed to judge them is
+// already in memory, so there is no reason to make a caller await a Promise just to learn their
+// query was malformed. `resolveQuery()`/`resolveWhere()` therefore throw synchronously, matching
+// `Model.ts`'s command-envelope checks. Only the async I/O path (`internal/values.ts`, reached once
+// a query/patch is already known-good) still raises `DataError`.
+function invalid(message: string): never {
+  throw new TypeError(message);
 }
 
 function isObject(value: unknown): value is Readonly<Record<string, unknown>> {
@@ -23,34 +33,46 @@ function isJsonObject(value: unknown): value is Readonly<Record<string, unknown>
   return prototype === Object.prototype || prototype === null;
 }
 
+// Walks index-by-index (never `Array.prototype.every`, which silently skips holes and would let
+// e.g. `{ meta: [, 'x'] }` sail through as if the hole were valid JSON) so a sparse array in a
+// query value is rejected the same way `internal/values.ts` rejects one on the write side.
+function isDenseArray(value: readonly unknown[]): boolean {
+  for (let index = 0; index < value.length; index += 1) {
+    if (!Object.hasOwn(value, index)) return false;
+  }
+  return true;
+}
+
 function isJson(value: unknown): value is JsonValue {
   if (value === null || typeof value === 'string' || typeof value === 'boolean') return true;
   if (typeof value === 'number') return Number.isFinite(value);
-  if (Array.isArray(value)) return value.every(isJson);
+  if (Array.isArray(value)) return isDenseArray(value) && value.every(isJson);
   return isJsonObject(value) && Object.values(value).every(isJson);
+}
+
+function isStringArray(value: readonly unknown[]): boolean {
+  return isDenseArray(value) && value.every((item) => typeof item === 'string');
 }
 
 function validateValue(meta: FieldMeta, value: unknown): asserts value is PortableValue {
   if (value === null) {
     if (meta.nullable) return;
-    invalid(new TypeError(`field "${meta.name}" is not nullable`));
+    invalid(`field "${meta.name}" is not nullable`);
   }
   if (meta.isArray) {
-    if (Array.isArray(value) && value.every((item) => typeof item === 'string')) return;
-    invalid(new TypeError(`field "${meta.name}" expects a string array`));
+    if (Array.isArray(value) && isStringArray(value)) return;
+    invalid(`field "${meta.name}" expects a string array`);
   }
   if (meta.base === 'json' && isJson(value)) return;
   if (meta.base === 'string' && typeof value === 'string') return;
   if (meta.base === 'boolean' && typeof value === 'boolean') return;
   if (meta.base === 'number' && typeof value === 'number' && Number.isFinite(value)) return;
-  invalid(new TypeError(`field "${meta.name}" expects ${meta.base}`));
+  invalid(`field "${meta.name}" expects ${meta.base}`);
 }
 
 function metaFor(definition: NormalizedModelDefinition, name: string): FieldMeta {
-  if (!Object.hasOwn(definition.fields, name))
-    invalid(new TypeError(`unknown query field "${name}"`));
-  const meta = definition.fields[name];
-  return meta;
+  if (!Object.hasOwn(definition.fields, name)) invalid(`unknown query field "${name}"`);
+  return definition.fields[name];
 }
 
 function resolveCondition(meta: FieldMeta, value: unknown): WhereCondition {
@@ -62,12 +84,13 @@ function resolveCondition(meta: FieldMeta, value: unknown): WhereCondition {
     return { field: meta.name, op: 'eq', value };
   }
   const keys = Object.keys(value);
-  if (keys.length !== 1) invalid(new TypeError(`field "${meta.name}" has an invalid operator`));
+  if (keys.length !== 1) invalid(`field "${meta.name}" has an invalid operator`);
   const [operator] = keys;
   const operand = value[operator];
   if (operator === 'in') {
-    if (!Array.isArray(operand))
-      invalid(new TypeError(`field "${meta.name}" requires an in array`));
+    if (!Array.isArray(operand) || !isDenseArray(operand)) {
+      invalid(`field "${meta.name}" requires an in array`);
+    }
     for (const item of operand) {
       if (item !== null) validateValue(meta, item);
     }
@@ -84,11 +107,11 @@ function resolveCondition(meta: FieldMeta, value: unknown): WhereCondition {
   ) {
     return { field: meta.name, op: 'starts_with', value: operand };
   }
-  invalid(new TypeError(`field "${meta.name}" does not support operator "${operator}"`));
+  invalid(`field "${meta.name}" does not support operator "${operator}"`);
 }
 
 function resolveWhere(definition: NormalizedModelDefinition, where: unknown): WhereClause {
-  if (!isObject(where)) invalid(new TypeError('where must be an object'));
+  if (!isObject(where)) invalid('where must be an object');
   return Object.freeze(
     Object.entries(where).map(([name, value]) =>
       resolveCondition(metaFor(definition, name), value),
@@ -97,39 +120,54 @@ function resolveWhere(definition: NormalizedModelDefinition, where: unknown): Wh
 }
 
 function resolveOrderBy(definition: NormalizedModelDefinition, value: unknown) {
-  if (!isObject(value)) invalid(new TypeError('orderBy must be an object'));
+  if (!isObject(value)) invalid('orderBy must be an object');
   return Object.freeze(
     Object.entries(value).map(([field, direction]) => {
       metaFor(definition, field);
       if (direction !== 'asc' && direction !== 'desc')
-        invalid(new TypeError('order direction must be asc or desc'));
+        invalid('order direction must be asc or desc');
       return Object.freeze({ field, direction });
     }),
   );
 }
 
-function resolveInteger(value: unknown, label: string): number {
-  if (typeof value !== 'number' || !Number.isInteger(value) || value < 0)
-    invalid(new TypeError(`${label} must be a non-negative integer`));
+function resolveLimit(value: unknown): number {
+  if (value === undefined) return DEFAULT_LIMIT;
+  if (
+    typeof value !== 'number' ||
+    !Number.isInteger(value) ||
+    value < MIN_LIMIT ||
+    value > MAX_LIMIT
+  ) {
+    invalid(`limit must be an integer between ${MIN_LIMIT} and ${MAX_LIMIT}`);
+  }
+  return value;
+}
+
+function resolveOffset(value: unknown): number | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
+    invalid('offset must be a non-negative integer');
+  }
   return value;
 }
 
 function resolveQuery(definition: NormalizedModelDefinition, query: unknown): ResolvedQuery {
-  if (!isObject(query)) invalid(new TypeError('query must be an object'));
+  if (!isObject(query)) invalid('query must be an object');
   for (const key of Object.keys(query)) {
     if (!['where', 'orderBy', 'limit', 'offset'].includes(key))
-      invalid(new TypeError(`unknown query option "${key}"`));
+      invalid(`unknown query option "${key}"`);
   }
   const result: {
     where?: WhereClause;
     orderBy?: ResolvedQuery['orderBy'];
-    limit?: number;
+    limit: number;
     offset?: number;
-  } = {};
+  } = { limit: resolveLimit(query.limit) };
   if (query.where !== undefined) result.where = resolveWhere(definition, query.where);
   if (query.orderBy !== undefined) result.orderBy = resolveOrderBy(definition, query.orderBy);
-  if (query.limit !== undefined) result.limit = resolveInteger(query.limit, 'limit');
-  if (query.offset !== undefined) result.offset = resolveInteger(query.offset, 'offset');
+  const offset = resolveOffset(query.offset);
+  if (offset !== undefined) result.offset = offset;
   return Object.freeze(result);
 }
 

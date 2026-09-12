@@ -15,7 +15,8 @@ import { DataLifecycle } from './internal/lifecycle.js';
 import { ManagedSqlNative } from './internal/managedNative.js';
 import { establishSession } from './internal/openers.js';
 import type { MongoNative, SqlNative } from './internal/ports.js';
-import Model from './Model.js';
+import type Model from './Model.js';
+import { createModel } from './Model.js';
 import type { DataConfig, FieldsDef, IndexDefinition } from './types.js';
 
 interface ModelDeclaration {
@@ -119,7 +120,7 @@ class Data {
     if (this.#models.has(name)) {
       throw new TypeError(`model "${name}" is already declared on this Data instance`);
     }
-    const model = new Model(declareModel(name, definition), this.#lifecycle);
+    const model = createModel(declareModel(name, definition), this.#lifecycle);
     this.#models.set(name, model);
     return model;
   }

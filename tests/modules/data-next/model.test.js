@@ -3,7 +3,7 @@ import { afterEach, describe, expect, test } from 'bun:test';
 import Data, { DataError } from '../../../modules/data-next/index.js';
 import { declareModel } from '../../../modules/data-next/internal/declaration.js';
 import { DataLifecycle } from '../../../modules/data-next/internal/lifecycle.js';
-import Model from '../../../modules/data-next/Model.js';
+import { createModel } from '../../../modules/data-next/Model.js';
 
 const openData = async () => {
   const data = new Data({ name: 'data', dialect: 'sqlite', file: ':memory:' });
@@ -57,7 +57,7 @@ describe('data-next Model', () => {
       native: {},
       raw: null,
     }));
-    const model = new Model(declareModel('clocked', { fields: { name: 'string' } }), lifecycle, {
+    const model = createModel(declareModel('clocked', { fields: { name: 'string' } }), lifecycle, {
       createId: () => 'fixed-id',
       now: () => 123,
     });
@@ -87,7 +87,7 @@ describe('data-next Model', () => {
       native: {},
       raw: null,
     }));
-    const model = new Model(declareModel('probe', { fields: { name: 'string' } }), lifecycle);
+    const model = createModel(declareModel('probe', { fields: { name: 'string' } }), lifecycle);
 
     // A resolved query is an already-parsed AST - `where` is an array of `{ field, op, value }`
     // conditions, not the raw `{ name: 'ada' }` an application wrote. This fake store has no
@@ -95,13 +95,22 @@ describe('data-next Model', () => {
     // shape instead, resolution would have leaked into (or been left to) some other layer, which
     // is exactly what BLOCKER-1 forbids - every backend must receive the same already-resolved AST.
     await model.findMany({ where: { name: 'ada' } });
-    expect(received.find).toEqual({ where: [{ field: 'name', op: 'eq', value: 'ada' }] });
+    expect(received.find).toEqual({
+      where: [{ field: 'name', op: 'eq', value: 'ada' }],
+      limit: 50,
+    });
 
     await model.findById('ada');
-    expect(received.find).toEqual({ where: [{ field: 'id', op: 'eq', value: 'ada' }] });
+    expect(received.find).toEqual({
+      where: [{ field: 'id', op: 'eq', value: 'ada' }],
+      limit: 50,
+    });
 
     await model.findOne({ where: { name: 'ada' } });
-    expect(received.find).toEqual({ where: [{ field: 'name', op: 'eq', value: 'ada' }] });
+    expect(received.find).toEqual({
+      where: [{ field: 'name', op: 'eq', value: 'ada' }],
+      limit: 50,
+    });
 
     await lifecycle.close();
   });
@@ -258,9 +267,20 @@ describe('data-next Model', () => {
       }),
     ).toMatchObject([{ name: 'b' }]);
     expect(await users.findMany({ where: { score: null } })).toMatchObject([{ name: 'c' }]);
-    await expect(users.findMany({ where: { toString: 'x' } })).rejects.toMatchObject({
-      code: 'invalid_data',
-    });
+    expect(() => users.findMany({ where: { toString: 'x' } })).toThrow(TypeError);
+  });
+
+  test('applies a default limit of 50 when findMany omits one, before any I/O parses it', async () => {
+    const opened = await openData();
+    data = opened.data;
+    const { users } = opened;
+    await Promise.all(
+      Array.from({ length: 51 }, (_, index) =>
+        users.create({ name: `name-${index}`, active: true, tags: [], meta: null, score: null }),
+      ),
+    );
+    expect(await users.findMany({})).toHaveLength(50);
+    expect(await users.findMany({ limit: 200 })).toHaveLength(51);
   });
 
   test('maps update outcomes and concurrent writes correctly', async () => {
@@ -299,8 +319,119 @@ describe('data-next Model', () => {
     expect(new Set(rows.map((row) => row.id)).size).toBe(20);
   });
 
+  describe('rejects malformed public updateById input with a precise code, message, cause, and no partial write', () => {
+    async function expectUpdateRejected(users, id, patch, options, code, messagePattern) {
+      const before = await users.findById(id);
+      const shape = { code, message: expect.stringMatching(messagePattern) };
+      if (code === 'invalid_data') shape.cause = expect.any(TypeError);
+      await expect(users.updateById(id, patch, options)).rejects.toMatchObject(shape);
+      expect(await users.findById(id)).toEqual(before);
+    }
+
+    test.each([
+      ['id', 'forged'],
+      ['revision', 99],
+      ['createdAt', 1],
+      ['updatedAt', 1],
+    ])('rejects a forged system field "%s"', async (name, value) => {
+      const opened = await openData();
+      data = opened.data;
+      const created = await opened.users.create({
+        name: 'one',
+        active: true,
+        tags: [],
+        meta: null,
+        score: null,
+      });
+      await expectUpdateRejected(
+        opened.users,
+        created.id,
+        { [name]: value },
+        undefined,
+        'invalid_data',
+        new RegExp(`system field "${name}"`),
+      );
+    });
+
+    test.each(['toString', '__proto__', 'constructor'])(
+      'rejects an own field literally named "%s"',
+      async (name) => {
+        const opened = await openData();
+        data = opened.data;
+        const created = await opened.users.create({
+          name: 'one',
+          active: true,
+          tags: [],
+          meta: null,
+          score: null,
+        });
+        const patch = Object.fromEntries([[name, 'x']]);
+        expect(Object.hasOwn(patch, name)).toBe(true);
+        await expectUpdateRejected(
+          opened.users,
+          created.id,
+          patch,
+          undefined,
+          'invalid_data',
+          new RegExp(`unknown field "${name}"`),
+        );
+      },
+    );
+
+    test('rejects an unknown field', async () => {
+      const opened = await openData();
+      data = opened.data;
+      const created = await opened.users.create({
+        name: 'one',
+        active: true,
+        tags: [],
+        meta: null,
+        score: null,
+      });
+      await expectUpdateRejected(
+        opened.users,
+        created.id,
+        { bogus: 'x' },
+        undefined,
+        'invalid_data',
+        /unknown field "bogus"/,
+      );
+    });
+
+    test('rejects updating a row that does not exist, changing nothing', async () => {
+      const opened = await openData();
+      data = opened.data;
+      const before = await opened.users.findMany({});
+      await expect(opened.users.updateById('missing', { active: false })).rejects.toMatchObject({
+        code: 'not_found',
+        message: expect.stringMatching(/was not_found/),
+      });
+      expect(await opened.users.findMany({})).toEqual(before);
+    });
+
+    test('rejects a stale revision as a conflict, leaving the row untouched', async () => {
+      const opened = await openData();
+      data = opened.data;
+      const created = await opened.users.create({
+        name: 'one',
+        active: true,
+        tags: [],
+        meta: null,
+        score: null,
+      });
+      await expectUpdateRejected(
+        opened.users,
+        created.id,
+        { active: false },
+        { revision: created.revision + 1 },
+        'conflict',
+        /was conflict/,
+      );
+    });
+  });
+
   test('rejects malformed command arguments synchronously with TypeError, before any I/O', () => {
-    const model = new Model(
+    const model = createModel(
       declareModel('probe', { fields: { name: 'string' } }),
       new DataLifecycle(),
     );
@@ -312,8 +443,23 @@ describe('data-next Model', () => {
     expect(() => model.deleteById(1)).toThrow(TypeError);
   });
 
+  test('rejects malformed query DSL arguments synchronously with TypeError, before any I/O', () => {
+    const model = createModel(
+      declareModel('probe', { fields: { title: 'string' } }),
+      new DataLifecycle(),
+    );
+    expect(() => model.findMany({ limit: 'x' })).toThrow(TypeError);
+    expect(() => model.findMany({ limit: 0 })).toThrow(TypeError);
+    expect(() => model.findMany({ limit: 201 })).toThrow(TypeError);
+    expect(() => model.findMany({ offset: -1 })).toThrow(TypeError);
+    expect(() => model.findMany({ orderBy: { title: 'sideways' } })).toThrow(TypeError);
+    expect(() => model.findMany({ orderBy: { bogus: 'asc' } })).toThrow(TypeError);
+    expect(() => model.findOne({ where: { title: 5 } })).toThrow(TypeError);
+    expect(() => model.findOne({ where: { bogus: 'x' } })).toThrow(TypeError);
+  });
+
   test('rejects malformed update options (shape and revision) synchronously with TypeError', () => {
-    const model = new Model(
+    const model = createModel(
       declareModel('probe', { fields: { name: 'string' } }),
       new DataLifecycle(),
     );
@@ -327,5 +473,15 @@ describe('data-next Model', () => {
     const barrel = await import('../../../modules/data-next/index.js');
     expect(barrel.Model).toBeUndefined();
     expect(Object.keys(barrel).sort()).not.toContain('Model');
+  });
+
+  test("rejects direct construction, even via an instance's own `.constructor`", async () => {
+    const opened = await openData();
+    data = opened.data;
+    const Ctor = opened.users.constructor;
+    expect(() => new Ctor({ name: 'x' }, {}, {})).toThrow(TypeError);
+    expect(
+      () => new Ctor(declareModel('bypass', { fields: { name: 'string' } }), new DataLifecycle()),
+    ).toThrow(TypeError);
   });
 });

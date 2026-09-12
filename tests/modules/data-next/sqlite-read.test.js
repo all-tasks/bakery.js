@@ -4,7 +4,6 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { sqliteError } from '../../../modules/data-next/adapters/sqlite/errors.js';
 import { openSqliteSession } from '../../../modules/data-next/adapters/sqlite/open.js';
-import { DataError } from '../../../modules/data-next/errors.js';
 import { declareModel } from '../../../modules/data-next/internal/declaration.js';
 import { resolveQuery, resolveWhere } from '../../../modules/data-next/internal/query.js';
 
@@ -107,14 +106,9 @@ describe('sqlite ModelStore read slice', () => {
       { toString: null },
     ];
     for (const where of invalidWheres) {
-      expect(() => resolveWhere(def, where)).toThrow(DataError);
-      try {
-        resolveWhere(def, where);
-      } catch (error) {
-        expect(error).toMatchObject({ code: 'invalid_data', cause: expect.any(TypeError) });
-      }
+      expect(() => resolveWhere(def, where)).toThrow(TypeError);
     }
-    expect(() => resolveQuery(def, { orderBy: { valueOf: 'asc' } })).toThrow(DataError);
+    expect(() => resolveQuery(def, { orderBy: { valueOf: 'asc' } })).toThrow(TypeError);
   });
 
   test('treats empty in arrays as no matches', async () => {

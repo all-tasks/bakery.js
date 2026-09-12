@@ -137,8 +137,13 @@ bun demos/18.data-next/index.js
   顺序错误，不是因缺少连接而失败的操作。
 - `close()` 不会因被调用多次而抛错；即使从未调用 `open()`，也可在 `finally` 块等场景中防御性地安全调用。
 - 从 `data.model()` 本身声明重复模型名称会同步抛出 `TypeError`。
-- 无效 Model 数据会以 `DataError('invalid_data')` 拒绝。`updateById()` 对缺失记录以 `not_found` 拒绝，对未成功的
-  预期 revision 以 `conflict` 拒绝；`deleteById()` 对不存在的记录则返回 `false`。
+- 命令参数本身的错误——坏 `id`、坏 `patch`/`options` 形状，或 `where`/`orderBy`/`limit`/`offset` 的错误（未知
+  字段、错误的操作符、值类型不匹配、超范围的 `limit`、负数 `offset` 等）——都会在创建任何 Promise 之前同步抛出
+  `TypeError`：`findMany`/`findOne`/`findById` 会预先针对模型已在内存中的字段声明解析完整的查询 DSL，不需要
+  等待任何 I/O 就能判定。`limit` 默认 `50`，必须在 `1` 到 `200` 之间；`offset` 必须是非负整数。
+- 无效的 Model *数据*——create/update 载荷的字段值——会从异步 I/O 路径以 `DataError('invalid_data')` 拒绝，因为
+  这要依据后端最终存储的内容来判定。`updateById()` 对缺失记录以 `not_found` 拒绝，对未成功的预期 revision 以
+  `conflict` 拒绝；`deleteById()` 对不存在的记录则返回 `false`。
 
 ### 内部 SQLite where 语义
 

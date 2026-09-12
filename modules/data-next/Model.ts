@@ -31,12 +31,23 @@ const DEFAULT_DEPENDENCIES: ModelDependencies = Object.freeze({
   now: Date.now,
 });
 
+// Guards the constructor so `data.model()` (via `createModel()` below) is the only way to obtain a
+// `Model` - not just by omission from the public barrel (an application could otherwise still
+// reach the class through `someModel.constructor` and call `new` on it directly), but by requiring
+// a value nothing outside this module can produce. A plain private field wouldn't help here: the
+// check has to run inside the constructor itself, before `this` is usable at all.
+const MODEL_TOKEN: unique symbol = Symbol('data-next Model constructor token');
+
 // Command-envelope checks: the shape of the command itself (which row, how to write it), decided
 // without ever consulting a model's field definitions. These throw synchronously, before any
 // Promise is created, matching the repository convention that a caller's own argument mistake is a
-// `TypeError`. Anything that instead depends on the model's declared fields (unknown/mistyped
-// field values, query field names, ...) stays a `DataError('invalid_data')` raised from inside the
-// async I/O path below - see `internal/values.ts` and `internal/query.ts`.
+// `TypeError`. The query DSL (`where`/`orderBy`/`limit`/`offset`) is the same kind of mistake - a
+// caller passed something malformed - and is resolved synchronously too, via
+// `internal/query.ts#resolveQuery()`, before any I/O path starts. Only the *business content* of a
+// create/update payload (unknown/mistyped field values) depends on data already committed to the
+// backend in spirit only, not in fact - declared fields live in memory - but stays an async
+// `DataError('invalid_data')` raised from inside the async I/O path below, to keep create/update
+// and their surrounding transaction semantics uniform - see `internal/values.ts`.
 function assertId(id: unknown): asserts id is string {
   if (typeof id !== 'string' || !id) throw new TypeError('id must be a non-empty string');
 }
@@ -81,10 +92,14 @@ class Model {
   #preparation: Promise<ModelStore> | undefined;
 
   constructor(
+    token: symbol,
     definition: NormalizedModelDefinition,
     lifecycle: DataLifecycle,
     dependencies: ModelDependencies = DEFAULT_DEPENDENCIES,
   ) {
+    if (token !== MODEL_TOKEN) {
+      throw new TypeError('Model cannot be constructed directly; use Data#model() instead');
+    }
     this.#definition = definition;
     this.#lifecycle = lifecycle;
     this.#dependencies = dependencies;
@@ -97,17 +112,20 @@ class Model {
 
   findById(id: unknown): Promise<PortableRow | null> {
     assertId(id);
-    return this.#findFirst(id);
+    const query = resolveQuery(this.#definition, { where: { id } });
+    return this.#firstOf(query);
   }
 
   findOne(query: unknown): Promise<PortableRow | null> {
     assertFindOneQuery(query);
-    return this.#findOne(query);
+    const resolved = resolveQuery(this.#definition, query);
+    return this.#firstOf(resolved);
   }
 
   findMany(query: unknown = {}): Promise<readonly PortableRow[]> {
     assertPlainInput(query, 'findMany query');
-    return this.#findMany(query);
+    const resolved = resolveQuery(this.#definition, query);
+    return this.#withStore((store) => store.find(resolved));
   }
 
   updateById(id: unknown, patch: unknown, options?: unknown): Promise<PortableRow> {
@@ -135,23 +153,9 @@ class Model {
     return this.#withStore((store) => store.insert(row));
   }
 
-  async #findFirst(id: string): Promise<PortableRow | null> {
-    const query = resolveQuery(this.#definition, { where: { id } });
-    return this.#firstOf(query);
-  }
-
-  async #findOne(query: FindOneQuery): Promise<PortableRow | null> {
-    return this.#firstOf(resolveQuery(this.#definition, query));
-  }
-
   async #firstOf(query: ResolvedQuery): Promise<PortableRow | null> {
     const rows = await this.#withStore((store) => store.find(query));
     return rows[0] ?? null;
-  }
-
-  async #findMany(query: Record<string, unknown>): Promise<readonly PortableRow[]> {
-    const resolved = resolveQuery(this.#definition, query);
-    return this.#withStore((store) => store.find(resolved));
   }
 
   async #updateById(
@@ -197,6 +201,17 @@ class Model {
   }
 }
 
+/** The only way to obtain a `Model` outside this file - `Data#model()` calls this, never `new
+ *  Model()` directly, so every live instance is provably backed by a real declaration and
+ *  lifecycle. See `MODEL_TOKEN` above for what actually enforces that at runtime. */
+function createModel(
+  definition: NormalizedModelDefinition,
+  lifecycle: DataLifecycle,
+  dependencies: ModelDependencies = DEFAULT_DEPENDENCIES,
+): Model {
+  return new Model(MODEL_TOKEN, definition, lifecycle, dependencies);
+}
+
 export type { ModelDependencies, UpdateOptions };
-export { DEFAULT_DEPENDENCIES, Model };
+export { createModel, DEFAULT_DEPENDENCIES, Model };
 export default Model;

@@ -1,5 +1,4 @@
 import { describe, expect, test } from 'bun:test';
-import { DataError } from '../../../modules/data-next/errors.js';
 import { declareModel } from '../../../modules/data-next/internal/declaration.js';
 import { resolveQuery, resolveWhere } from '../../../modules/data-next/internal/query.js';
 
@@ -44,7 +43,19 @@ describe('data-next query resolver', () => {
     });
   });
 
-  test('rejects invalid field, operator, value, and pagination with the original cause', () => {
+  test('applies the default limit of 50 when a query omits one', () => {
+    expect(resolveQuery(definition(), {})).toEqual({ limit: 50 });
+    expect(resolveQuery(definition(), { where: { title: 'post' } })).toEqual({
+      where: [{ field: 'title', op: 'eq', value: 'post' }],
+      limit: 50,
+    });
+  });
+
+  // Query DSL mistakes are the caller's own argument mistake, exactly like a malformed `id` or
+  // `patch` - both `resolveWhere` and `resolveQuery` throw synchronously, before any Promise is
+  // created (see Model.ts and internal/query.ts's header comment), so this asserts `TypeError`
+  // directly rather than a `DataError` wrapping one.
+  test('rejects invalid field, operator, and value shapes synchronously with TypeError', () => {
     const cases = [
       { unknown: 'value' },
       { active: { startsWith: 'no' } },
@@ -54,14 +65,25 @@ describe('data-next query resolver', () => {
       { meta: new Date() },
     ];
     for (const where of cases) {
-      expect(() => resolveWhere(definition(), where)).toThrow(DataError);
-      try {
-        resolveWhere(definition(), where);
-      } catch (error) {
-        expect(error).toMatchObject({ code: 'invalid_data' });
-        expect(error).toHaveProperty('cause');
-      }
+      expect(() => resolveWhere(definition(), where)).toThrow(TypeError);
     }
-    expect(() => resolveQuery(definition(), { limit: -1 })).toThrow(DataError);
+  });
+
+  test('rejects out-of-range or malformed pagination synchronously with TypeError', () => {
+    expect(() => resolveQuery(definition(), { limit: -1 })).toThrow(TypeError);
+    expect(() => resolveQuery(definition(), { limit: 0 })).toThrow(TypeError);
+    expect(() => resolveQuery(definition(), { limit: 201 })).toThrow(TypeError);
+    expect(() => resolveQuery(definition(), { limit: 'x' })).toThrow(TypeError);
+    expect(() => resolveQuery(definition(), { offset: -1 })).toThrow(TypeError);
+    expect(() => resolveQuery(definition(), { offset: 1.5 })).toThrow(TypeError);
+  });
+
+  test('rejects sparse arrays in query values synchronously with TypeError', () => {
+    const sparseIn = new Array(2);
+    sparseIn[1] = true;
+    expect(() => resolveWhere(definition(), { active: { in: sparseIn } })).toThrow(TypeError);
+    const sparseJson = { items: new Array(2) };
+    sparseJson.items[1] = 'present';
+    expect(() => resolveWhere(definition(), { meta: sparseJson })).toThrow(TypeError);
   });
 });

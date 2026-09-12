@@ -1,3 +1,5 @@
+import { createContext } from '#lib/context';
+import { provide } from '#lib/provide';
 import type { Step } from '#lib/types';
 
 import type Model from '../Model.js';
@@ -6,21 +8,15 @@ interface ContextOptions {
   readonly as?: string;
 }
 
-const RESERVED_KEYS = new Set([
-  'req',
-  'request',
-  'response',
-  'steps',
-  'route',
-  'throw',
-  'next',
-  'provide',
-]);
-
+// Reuses `provide()`'s own reserved/duplicate-name validation (see lib/provide.ts's
+// `RESERVED_NAMES`) instead of hand-maintaining a second copy of Context's reserved key list here.
+// A throwaway `Context` costs nothing at `data.context()` registration time (once per binding, not
+// per request) and can never drift from the real rule, unlike a literal copy of the name list.
 function assertKey(key: unknown): asserts key is string {
-  if (typeof key !== 'string' || !key || RESERVED_KEYS.has(key) || key in Object.prototype) {
-    throw new TypeError('context key must be a safe, non-reserved string');
+  if (typeof key !== 'string' || !key) {
+    throw new TypeError('context key must be a non-empty string');
   }
+  provide(createContext(new Request('http://data-next.internal/')), key, {});
 }
 
 function commands(model: Model): object {
