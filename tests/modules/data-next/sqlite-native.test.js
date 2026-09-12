@@ -101,6 +101,43 @@ describe('parameter validation is synchronous', () => {
   });
 });
 
+describe('the public Data#native facade validates synchronously too (P0-3)', () => {
+  // `Data#native` (internal/managedNative.ts's `ManagedSqlNative`) is a different code path from
+  // `session.native` above: every call goes through `DataLifecycle#withSession()`, an `async`
+  // method. Before the fix this meant a bad `sql`/`params` argument only surfaced once
+  // `withSession()`'s promise rejected - i.e. `data.native.query('')` looked synchronous but
+  // actually returned an already-rejected promise instead of throwing. These three cases each
+  // assert the call throws before any promise is even created, matching `session.native`'s
+  // contract and the README's documented behavior.
+  async function openedData() {
+    const data = new Data({ name: 'sync-facade', dialect: 'sqlite', file: fixture() });
+    await data.open();
+    return data;
+  }
+
+  test('data.native.query()/run() throw synchronously for a blank sql string', async () => {
+    const data = await openedData();
+    expect(() => data.native.query('')).toThrow(TypeError);
+    expect(() => data.native.query('   ')).toThrow(TypeError);
+    expect(() => data.native.run('')).toThrow(TypeError);
+    await data.close();
+  });
+
+  test('data.native.query()/run() throw synchronously for a non-string sql', async () => {
+    const data = await openedData();
+    expect(() => data.native.query(42)).toThrow(TypeError);
+    expect(() => data.native.run(null)).toThrow(TypeError);
+    await data.close();
+  });
+
+  test('data.native.query()/run() throw synchronously when params is not an array', async () => {
+    const data = await openedData();
+    expect(() => data.native.query('SELECT 1', 'not-array')).toThrow(TypeError);
+    expect(() => data.native.run('SELECT 1', { bad: true })).toThrow(TypeError);
+    await data.close();
+  });
+});
+
 describe('transaction()', () => {
   test('commits when the callback resolves; writes are visible afterward', async () => {
     const session = await openSqliteSession({ name: 'commit', dialect: 'sqlite', file: fixture() });
@@ -134,7 +171,7 @@ describe('transaction()', () => {
     await session.close();
   });
 
-  test('the transaction handle is stale immediately after the transaction settles', async () => {
+  test('all three tx methods are stale immediately after the transaction commits (P0-2)', async () => {
     const session = await openSqliteSession({ name: 'stale', dialect: 'sqlite', file: fixture() });
     let capturedTx;
     await session.native.transaction(async (tx) => {
@@ -143,6 +180,40 @@ describe('transaction()', () => {
     });
     await expect(capturedTx.query('SELECT 1')).rejects.toMatchObject({ code: 'invalid_data' });
     await expect(capturedTx.run('SELECT 1')).rejects.toMatchObject({ code: 'invalid_data' });
+    // Regression: `transaction()` used to skip the generation guard entirely and reach the owner
+    // directly, so a `tx` kept past commit could open a brand new transaction instead of failing.
+    await expect(capturedTx.transaction(async () => {})).rejects.toMatchObject({
+      code: 'invalid_data',
+    });
+    await session.close();
+  });
+
+  test('all three tx methods are stale immediately after the transaction rolls back (P0-2)', async () => {
+    const session = await openSqliteSession({
+      name: 'stale-rollback',
+      dialect: 'sqlite',
+      file: fixture(),
+    });
+    let capturedTx;
+    const failure = new Error('deliberate rollback');
+    await expect(
+      session.native.transaction(async (tx) => {
+        capturedTx = tx;
+        await tx.run('CREATE TABLE t (id TEXT)');
+        throw failure;
+      }),
+    ).rejects.toBe(failure);
+
+    await expect(capturedTx.query('SELECT 1')).rejects.toMatchObject({ code: 'invalid_data' });
+    await expect(capturedTx.run('SELECT 1')).rejects.toMatchObject({ code: 'invalid_data' });
+    await expect(capturedTx.transaction(async () => {})).rejects.toMatchObject({
+      code: 'invalid_data',
+    });
+    // The stale handle could not have opened a new transaction: no second attempt landed.
+    const tables = await session.native.query(
+      "SELECT name FROM sqlite_master WHERE type = 'table'",
+    );
+    expect(tables).toEqual([]);
     await session.close();
   });
 
@@ -178,6 +249,98 @@ describe('transaction()', () => {
   });
 });
 
+describe('a SQLiteError the callback raises itself passes through by identity (P0-4)', () => {
+  test('a real SQLiteError thrown from the transaction callback is rethrown unchanged, not remapped', async () => {
+    const session = await openSqliteSession({
+      name: 'callback-sqlite-error',
+      dialect: 'sqlite',
+      file: fixture(),
+    });
+    await session.native.run('CREATE TABLE t (id TEXT)');
+
+    // Capture a real driver error via the raw escape hatch first, so the identity check below
+    // compares against an actual `SQLiteError` instance rather than a lookalike.
+    let captured;
+    try {
+      session.raw.run('not valid sql');
+    } catch (error) {
+      captured = error;
+    }
+    expect(captured.name).toBe('SQLiteError');
+
+    const rejection = await captureRejection(() =>
+      session.native.transaction(async (tx) => {
+        await tx.run('INSERT INTO t (id) VALUES (?)', ['x']);
+        throw captured;
+      }),
+    );
+    // Regression: the owner used to catch every `SQLiteError`, including one the callback threw
+    // itself, and rewrite it into a `DataError('invalid_data')` - losing identity entirely.
+    expect(rejection).toBe(captured);
+    expect(await session.native.query('SELECT * FROM t')).toEqual([]);
+    await session.close();
+  });
+});
+
+describe('top-level query()/run() are autocommit, not implicitly transactional (P0-1)', () => {
+  test('VACUUM succeeds through the public Data#native facade', async () => {
+    const data = new Data({ name: 'vacuum', dialect: 'sqlite', file: fixture() });
+    await data.open();
+    await data.native.run('CREATE TABLE t (id TEXT)');
+    await expect(data.native.run('VACUUM')).resolves.toBeUndefined();
+    await data.close();
+  });
+
+  test('VACUUM succeeds directly on session.native too', async () => {
+    const session = await openSqliteSession({
+      name: 'vacuum2',
+      dialect: 'sqlite',
+      file: fixture(),
+    });
+    await session.native.run('CREATE TABLE t (id TEXT)');
+    await expect(session.native.run('VACUUM')).resolves.toBeUndefined();
+    await session.close();
+  });
+
+  test('an explicit transaction queued behind a pending autocommit statement still serializes', async () => {
+    const session = await openSqliteSession({
+      name: 'interleave',
+      dialect: 'sqlite',
+      file: fixture(),
+    });
+    await session.native.run('CREATE TABLE t (id TEXT)');
+    const owner = session.transactionOwner();
+    const order = [];
+
+    let releaseAutocommit;
+    const gate = new Promise((resolve) => {
+      releaseAutocommit = resolve;
+    });
+    const autocommitPromise = owner.runAutocommit(async () => {
+      order.push('autocommit-begin');
+      await gate;
+      order.push('autocommit-end');
+    });
+    await macrotask();
+
+    let txStarted = false;
+    const txPromise = session.native.transaction(async (tx) => {
+      txStarted = true;
+      order.push('tx-begin');
+      await tx.run('INSERT INTO t (id) VALUES (?)', ['a']);
+      order.push('tx-end');
+    });
+    await macrotask();
+    expect(txStarted).toBe(false);
+
+    releaseAutocommit();
+    await autocommitPromise;
+    await txPromise;
+    expect(order).toEqual(['autocommit-begin', 'autocommit-end', 'tx-begin', 'tx-end']);
+    await session.close();
+  });
+});
+
 describe('error normalization is consistent across query(), run() and transaction() (INC-5 prerequisite)', () => {
   test('the same bad SQL maps to the same DataError code through all three entry points', async () => {
     const session = await openSqliteSession({
@@ -198,6 +361,75 @@ describe('error normalization is consistent across query(), run() and transactio
       expect(error.code).toBe('invalid_data');
       expect(error.cause).toBeInstanceOf(Error);
     }
+    await session.close();
+  });
+});
+
+describe('three categories of bad SQL, per entry point, leave data unchanged (P1-5)', () => {
+  async function rejectionsThroughAllEntryPoints(session, sql) {
+    const fromQuery = await captureRejection(() => session.native.query(sql));
+    const fromRun = await captureRejection(() => session.native.run(sql));
+    const fromTransaction = await captureRejection(() =>
+      session.native.transaction(async (tx) => tx.run(sql)),
+    );
+    return { fromQuery, fromRun, fromTransaction };
+  }
+
+  test('a syntax error maps to invalid_data with a codeless driver cause, through all three entry points', async () => {
+    const session = await openSqliteSession({
+      name: 'syntax-all',
+      dialect: 'sqlite',
+      file: fixture(),
+    });
+    await session.native.run('CREATE TABLE t (id TEXT)');
+    await session.native.run('INSERT INTO t (id) VALUES (?)', ['kept']);
+
+    const errors = await rejectionsThroughAllEntryPoints(session, 'not valid sql');
+    for (const error of Object.values(errors)) {
+      expect(error.code).toBe('invalid_data');
+      expect(error.cause).toBeInstanceOf(Error);
+      expect(error.cause.code).toBeUndefined();
+    }
+    expect(await session.native.query('SELECT * FROM t')).toEqual([{ id: 'kept' }]);
+    await session.close();
+  });
+
+  test('a STRICT-table type error maps to invalid_data with the driver constraint code, through all three entry points', async () => {
+    const session = await openSqliteSession({
+      name: 'strict-all',
+      dialect: 'sqlite',
+      file: fixture(),
+    });
+    await session.native.run('CREATE TABLE t (id TEXT PRIMARY KEY, n INTEGER) STRICT');
+    await session.native.run('INSERT INTO t (id, n) VALUES (?, ?)', ['kept', 1]);
+    const badSql = "INSERT INTO t (id, n) VALUES ('new', 'not-a-number')";
+
+    const errors = await rejectionsThroughAllEntryPoints(session, badSql);
+    for (const error of Object.values(errors)) {
+      expect(error.code).toBe('invalid_data');
+      expect(error.cause).toBeInstanceOf(Error);
+      expect(error.cause.code).toBe('SQLITE_CONSTRAINT_DATATYPE');
+    }
+    expect(await session.native.query('SELECT * FROM t')).toEqual([{ id: 'kept', n: 1 }]);
+    await session.close();
+  });
+
+  test('a unique-constraint violation via native SQL maps to unique_violation, not busy, and leaves data unchanged', async () => {
+    const session = await openSqliteSession({
+      name: 'unique-all',
+      dialect: 'sqlite',
+      file: fixture(),
+    });
+    await session.native.run('CREATE TABLE t (id TEXT PRIMARY KEY)');
+    await session.native.run('INSERT INTO t (id) VALUES (?)', ['dup']);
+    const badSql = "INSERT INTO t (id) VALUES ('dup')";
+
+    const errors = await rejectionsThroughAllEntryPoints(session, badSql);
+    for (const error of Object.values(errors)) {
+      expect(error.code).toBe('unique_violation');
+      expect(error.cause).toBeInstanceOf(Error);
+    }
+    expect(await session.native.query('SELECT * FROM t')).toEqual([{ id: 'dup' }]);
     await session.close();
   });
 });

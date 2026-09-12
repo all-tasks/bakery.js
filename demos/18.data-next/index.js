@@ -11,6 +11,10 @@
 
 import Data, { DataError } from '#modules/data-next';
 
+function assert(condition, message) {
+  if (!condition) throw new Error(message);
+}
+
 const data = new Data({ name: 'demo', dialect: 'sqlite', file: ':memory:' });
 console.info(`constructed: state="${data.state}" (no connection opened yet)`);
 
@@ -18,6 +22,7 @@ console.info('--- calling native before open() is rejected ---');
 try {
   data.native;
 } catch (error) {
+  if (!(error instanceof DataError) || error.code !== 'not_connected') throw error;
   console.info(`rejected as expected: ${error instanceof DataError} (${error.code})`);
 }
 
@@ -49,6 +54,7 @@ console.info('inserted one row via native.run()');
 
 console.info('--- managed native query(): read rows back (driver shape, not model-decoded) ---');
 const rows = await data.native.query('SELECT * FROM post ORDER BY id');
+assert(rows.length === 1, 'expected one row after the first insert');
 console.info(`read back ${rows.length} row(s): ${JSON.stringify(rows[0])}`);
 console.info('note: "published" is the raw driver value 1, not a decoded boolean - see README');
 
@@ -60,9 +66,12 @@ await data.native.transaction(async (tx) => {
     0,
   ]);
 });
-console.info(`row count after commit: ${(await data.native.query('SELECT * FROM post')).length}`);
+const rowsAfterCommit = await data.native.query('SELECT * FROM post');
+assert(rowsAfterCommit.length === 2, 'expected two rows after commit');
+console.info(`row count after commit: ${rowsAfterCommit.length}`);
 
 console.info('--- managed native transaction(): rolls back when the callback throws ---');
+const rollbackSentinel = new Error('deliberate failure to demonstrate rollback');
 try {
   await data.native.transaction(async (tx) => {
     await tx.run('INSERT INTO post (id, title, published) VALUES (?, ?, ?)', [
@@ -70,26 +79,29 @@ try {
       'Rolled back row',
       0,
     ]);
-    throw new Error('deliberate failure to demonstrate rollback');
+    throw rollbackSentinel;
   });
 } catch (error) {
+  if (error !== rollbackSentinel) throw error;
   console.info(
     `transaction rejected as expected, error passed through unchanged: ${error.message}`,
   );
 }
-console.info(
-  `row count after rollback (unchanged): ${(await data.native.query('SELECT * FROM post')).length}`,
-);
+const rowsAfterRollback = await data.native.query('SELECT * FROM post');
+assert(rowsAfterRollback.length === 2, 'expected rollback to preserve two rows');
+console.info(`row count after rollback (unchanged): ${rowsAfterRollback.length}`);
 
 console.info('--- declaring the same model twice throws synchronously ---');
 try {
   data.model('post', { fields: { title: 'string' } });
 } catch (error) {
+  if (!(error instanceof TypeError)) throw error;
   console.info(`rejected as expected: ${error instanceof TypeError}`);
 }
 
 console.info('--- data.raw: the final read-only escape hatch (bun:sqlite Database) ---');
 const rawCount = data.raw.query('SELECT COUNT(*) AS count FROM post').get();
+assert(rawCount.count === 2, 'expected raw query to see two rows');
 console.info(`raw.query() sees the same rows native SQL wrote: count=${rawCount.count}`);
 
 console.info('--- manual close() (idempotent) ---');

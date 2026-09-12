@@ -43,12 +43,14 @@ Available now:
   or otherwise invalidate `Data`-managed connection state.
 - `data.native.query(sql, params?)` / `data.native.run(sql, params?)` (SQLite) - execute arbitrary
   SQL against the same connection and the same single transaction coordinator model writes use
-  (see "Internal SQLite transaction sharing" below). `sql` must be a non-empty string and `params`,
-  if given, an array of bindable values (`string | number | boolean | bigint | null | Uint8Array`);
-  either mistake throws synchronously, before any driver call. `query()` returns rows exactly as
-  the driver produced them - plain `Record<string, unknown>`, **not** a model-decoded row - since
-  native SQL is arbitrary and unmodeled (a `boolean` field comes back as SQLite's own `0`/`1`, for
-  example). `run()` returns nothing. Both map driver failures the same way model writes do - see
+  (see "Internal SQLite transaction sharing" below). Top-level statements are queued with explicit
+  transactions but run in SQLite **autocommit** mode: they do not start `BEGIN`, so legal native
+  statements such as `await data.native.run('VACUUM')` work. `sql` must be a non-empty string and
+  `params`, if given, an array of bindable values (`string | number | boolean | bigint | null |
+  Uint8Array`); either mistake throws synchronously, before any driver call. `query()` returns rows
+  exactly as the driver produced them - plain `Record<string, unknown>`, **not** a model-decoded row
+  - since native SQL is arbitrary and unmodeled (a `boolean` field comes back as SQLite's own `0`/`1`,
+  for example). `run()` returns nothing. Both map driver failures the same way model writes do - see
   "Error semantics" below.
 - `data.native.transaction(fn)` (SQLite) - runs `fn` in one real transaction. `fn` receives its own
   `tx` (the same `query`/`run`/`transaction` shape) bound to that transaction; use `tx`, not the
@@ -56,7 +58,8 @@ Available now:
   `fn`'s returned promise settles; any rejection - including one thrown after an `await` - rolls
   the whole transaction back and rethrows `fn`'s own error **unchanged** (never swallowed, never
   rewritten to a `DataError`). `tx` becomes stale the instant the transaction settles - any further
-  call on a `tx` reference kept past that point throws `DataError('invalid_data')`. Nesting - a
+  `query()`, `run()`, or `transaction()` call on a `tx` reference kept past that point throws
+  `DataError('invalid_data')`. Nesting - a
   second `transaction()` call made from inside `fn`, whether through `tx` or by reaching back into
   `data.native` - is rejected the same way a nested model write is (`DataError('invalid_data')`,
   "nested SQLite transactions are not supported"); SQLite has one writer per connection, so a
@@ -132,6 +135,8 @@ await data.native.query('SELECT * FROM post_row'); // [{ id: 'p1', title: 'Hello
 await data.native.transaction(async (tx) => {
   await tx.run('INSERT INTO post_row (id, title) VALUES (?, ?)', ['p2', 'Committed']);
 }); // commits; a callback that throws rolls back and rethrows its own error unchanged
+
+await data.native.run('VACUUM'); // top-level native statements use SQLite autocommit
 
 await data.close(); // idempotent
 await data.close(); // no-op

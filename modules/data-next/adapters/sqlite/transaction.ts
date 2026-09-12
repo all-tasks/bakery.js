@@ -53,6 +53,15 @@ class SqliteTransaction {
     this.#assertActive = assertActive;
   }
 
+  /** Internal seam (not part of the public barrel): lets a facade built over this handle - e.g.
+   *  `buildTransactionFacade()`'s `transaction()` in native.ts, which otherwise never touches the
+   *  handle before delegating to the owner - check the same generation guard `query()`/`run()`
+   *  already check, so a `tx` reference kept past commit/rollback cannot open a brand new
+   *  transaction on the owner. */
+  assertActive(): void {
+    this.#assertActive();
+  }
+
   query<Row extends Record<string, unknown> = Record<string, unknown>>(
     sql: string,
   ): SqliteStatement<Row> {
@@ -71,10 +80,12 @@ class SqliteTransaction {
 
 /** Owns the sole connection-local transaction state for model writes and managed native SQL - one
  *  instance per open session, injected wherever a transaction is needed, so a second coordinator
- *  for the same connection cannot exist. Concurrent callers on the same session are queued and run
- *  their `BEGIN IMMEDIATE` transactions one at a time - SQLite only ever has one writer per
- *  connection, so serializing here is what lets `Promise.all([a.run(), b.run()])` on one `Data`
- *  succeed instead of racing the connection's transaction state. */
+ *  for the same connection cannot exist. Concurrent callers on the same session are queued one at a
+ *  time on `#queue` regardless of which method they call: `run()` wraps its turn in `BEGIN
+ *  IMMEDIATE`/`COMMIT`, `runAutocommit()` does not (see that method) - so an autocommit statement
+ *  and an explicit transaction still serialize against each other instead of racing the
+ *  connection's transaction state, which is what lets `Promise.all([a.run(), b.run()])` on one
+ *  `Data` succeed. */
 class SqliteTransactionOwner {
   #activeToken: symbol | undefined;
   #database: Database;
@@ -87,7 +98,8 @@ class SqliteTransactionOwner {
 
   /** Runs `operation` in one `BEGIN IMMEDIATE` transaction. It commits only after the operation
    *  settles; any rejection - including one raised after an `await` - rolls the whole transaction
-   *  back. Every handle created here is invalid once this promise settles.
+   *  back and is rethrown by identity, never renormalized (see `#execute()`). Every handle created
+   *  here is invalid once this promise settles.
    *
    *  A call made from outside any currently-running `operation` (a separate `Data.create()` call
    *  racing another, say) is queued behind the active transaction and runs once its turn comes -
@@ -95,12 +107,27 @@ class SqliteTransactionOwner {
    *  same logical call stack, `AsyncLocalStorage`-tracked across `await`) is true reentrancy on
    *  one connection that can never hold two open transactions, so it is rejected immediately. */
   async run<T>(operation: TransactionOperation<T>): Promise<T> {
+    return this.#schedule(operation, true);
+  }
+
+  /** Runs `operation` without `BEGIN`/`COMMIT` - queued behind whatever this owner is already
+   *  doing (transactional or not), so it still serializes with explicit transactions on this
+   *  connection, but does not open one of its own. This is the autocommit channel top-level
+   *  `native.query()`/`run()` use: SQLite statements that are illegal inside a transaction (e.g.
+   *  `VACUUM`) need a caller that never wraps them in `BEGIN IMMEDIATE`. */
+  async runAutocommit<T>(operation: TransactionOperation<T>): Promise<T> {
+    return this.#schedule(operation, false);
+  }
+
+  async #schedule<T>(operation: TransactionOperation<T>, transactional: boolean): Promise<T> {
     if (this.#reentrancy.getStore() !== undefined) {
       throw new DataError('invalid_data', 'nested SQLite transactions are not supported');
     }
     const token = Symbol('sqlite transaction');
     const turn = this.#queue.then(() =>
-      this.#reentrancy.run(token, () => this.#execute(token, operation)),
+      this.#reentrancy.run(token, () =>
+        transactional ? this.#execute(token, operation) : this.#executeAutocommit(token, operation),
+      ),
     );
     this.#queue = turn.then(
       () => undefined,
@@ -109,30 +136,52 @@ class SqliteTransactionOwner {
     return turn;
   }
 
-  async #execute<T>(token: symbol, operation: TransactionOperation<T>): Promise<T> {
-    let began = false;
+  /** Runs `operation` directly against the connection with no `BEGIN`/`COMMIT` of its own - the
+   *  active-token bookkeeping still applies so a handle used past this call is rejected the same
+   *  way a settled transaction's handle is, but there is nothing here for `operation`'s own error
+   *  to unwind: it is neither caught nor renormalized, it simply propagates. */
+  async #executeAutocommit<T>(token: symbol, operation: TransactionOperation<T>): Promise<T> {
+    this.#activeToken = token;
+    const transaction = new SqliteTransaction(this.#database, () => this.#assertActive(token));
     try {
-      this.#database.run('BEGIN IMMEDIATE');
-      began = true;
-      this.#activeToken = token;
-      const transaction = new SqliteTransaction(this.#database, () => this.#assertActive(token));
-      const result = await operation(transaction);
-      this.#database.run('COMMIT');
-      return result;
-    } catch (error) {
-      if (began && !this.#rollback()) {
-        // The connection never returned to a known state, so surface the error the caller produced
-        // instead of a mapping of it.
-        throw error;
-      }
-      // Gate on `instanceof SQLiteError` - the driver's own error class - rather than a `code`
-      // prefix: Bun leaves `code` undefined for syntax errors and missing tables, so a prefix check
-      // let those slip through unmapped while `sqliteError()`'s own fallback happily maps anything.
-      // Reusing the same class check the driver itself uses keeps this catch and `sqliteError()`
-      // agreeing on what counts as "from SQLite" instead of running two different judgments.
-      throw error instanceof SQLiteError ? sqliteError(error) : error;
+      return await operation(transaction);
     } finally {
       this.#activeToken = undefined;
+    }
+  }
+
+  /** `BEGIN IMMEDIATE`/`COMMIT` are this owner's own driver operations, so their failures are
+   *  normalized through `sqliteError()` here - the same judgment `#runOwnerStatement()` makes.
+   *  `operation`'s rejection is a different thing entirely: it is caught only to trigger a
+   *  rollback, then rethrown by strict identity, regardless of what kind of error it is (including
+   *  a `SQLiteError` the callback raised itself) - see transaction.ts's header and native.ts's
+   *  header for the "callback errors pass through unchanged" contract this keeps. */
+  async #execute<T>(token: symbol, operation: TransactionOperation<T>): Promise<T> {
+    this.#runOwnerStatement('BEGIN IMMEDIATE');
+    this.#activeToken = token;
+    const transaction = new SqliteTransaction(this.#database, () => this.#assertActive(token));
+    let result: T;
+    try {
+      result = await operation(transaction);
+    } catch (operationError) {
+      this.#activeToken = undefined;
+      this.#rollback();
+      throw operationError;
+    }
+    this.#activeToken = undefined;
+    this.#runOwnerStatement('COMMIT');
+    return result;
+  }
+
+  /** Runs one of the owner's own driver statements (`BEGIN IMMEDIATE`/`COMMIT`). Gate on
+   *  `instanceof SQLiteError` - the driver's own error class - rather than a `code` prefix: Bun
+   *  leaves `code` undefined for syntax errors and missing tables, so a prefix check would let
+   *  those slip through unmapped while `sqliteError()`'s own fallback happily maps anything. */
+  #runOwnerStatement(sql: string): void {
+    try {
+      this.#database.run(sql);
+    } catch (error) {
+      throw error instanceof SQLiteError ? sqliteError(error) : error;
     }
   }
 
@@ -159,17 +208,16 @@ class SqliteTransactionOwner {
     if (this.#activeToken !== token) throw new DataError('invalid_data', INACTIVE);
   }
 
-  /** Rolls back and reports whether the connection returned to a known state. The callback's own
-   *  error always survives; a rollback failure is recorded here, never rethrown in its place. Not
-   *  part of the public contract - a caller handed a `SqliteTransaction` has no way to reach the
-   *  owner behind it, so only `#execute()` can ever roll back. */
-  #rollback(): boolean {
+  /** Rolls back after `operation` rejects. The callback's own error always survives by identity
+   *  (see `#execute()`); a rollback failure is only recorded here, never thrown in its place - the
+   *  connection state may be unknown afterward, but the caller's own error is still the one that
+   *  matters. Not part of the public contract - a caller handed a `SqliteTransaction` has no way to
+   *  reach the owner behind it, so only `#execute()` can ever roll back. */
+  #rollback(): void {
     try {
       this.#database.run('ROLLBACK');
-      return true;
     } catch (rollbackError) {
       console.warn('data-next: sqlite ROLLBACK failed; connection state is unknown', rollbackError);
-      return false;
     }
   }
 }

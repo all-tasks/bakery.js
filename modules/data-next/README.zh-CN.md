@@ -38,19 +38,21 @@ PostgreSQL 与 MongoDB 已声明但尚未实现），拥有显式、可 await �
   被拒绝。对 SQLite 而言，`data.raw` 是 `bun:sqlite` 的 `Database` 实例 —— 最终的只读逃生口；
   调用方不得关闭它或以其它方式使 `Data` 管理的连接状态失效。
 - `data.native.query(sql, params?)` / `data.native.run(sql, params?)`（SQLite）—— 在与 model
-  写入共用的同一个连接、同一个事务协调器上执行任意 SQL（见下文"内部 SQLite 事务共享"）。`sql`
-  必须是非空字符串，`params`（如提供）必须是可绑定值（`string | number | boolean | bigint |
-  null | Uint8Array`）组成的数组；两者任一不满足都会在发起任何 driver 调用之前**同步**抛错。
-  `query()` 返回的行完全是驱动原样产出的形状 —— 普通 `Record<string, unknown>`，**不是**
-  model 解码后的行，因为 native SQL 是任意且未建模的（例如一个 `boolean` 字段会以 SQLite 自身
-  的 `0`/`1` 返回）。`run()` 不返回内容。两者对驱动失败的归一化方式与 model 写入一致 —— 见下文
-  "错误语义"。
+  写入共用的同一个连接、同一个事务协调器上执行任意 SQL（见下文"内部 SQLite 事务共享"）。顶层
+  语句会与显式事务排队，但以 SQLite **autocommit** 模式运行：不会启动 `BEGIN`，所以
+  `await data.native.run('VACUUM')` 这类合法 native SQL 可以执行。`sql` 必须是非空字符串，
+  `params`（如提供）必须是可绑定值（`string | number | boolean | bigint | null | Uint8Array`）组成的
+  数组；两者任一不满足都会在发起任何 driver 调用之前**同步**抛错。`query()` 返回的行完全是驱动
+  原样产出的形状 —— 普通 `Record<string, unknown>`，**不是** model 解码后的行，因为 native SQL
+  是任意且未建模的（例如一个 `boolean` 字段会以 SQLite 自身的 `0`/`1` 返回）。`run()` 不返回内容。
+  两者对驱动失败的归一化方式与 model 写入一致 —— 见下文"错误语义"。
 - `data.native.transaction(fn)`（SQLite）—— 在一个真实事务中运行 `fn`。`fn` 会收到绑定该事务的
   自有 `tx`（形状与 `query`/`run`/`transaction` 相同）；需要落在事务内的语句要用 `tx`，而不是
   外层的 `data.native`。只有 `fn` 返回的 promise settle 后才提交 —— 包括在某次 `await` 之后才
   抛错的情况 —— 任何拒绝都会回滚整个事务，并把 `fn` 自己的错误**原样**重新抛出（不吞错、不改写
-  成 `DataError`）。事务一旦 settle，`tx` 立即失效 —— 之后再对留存的 `tx` 引用调用任何方法都会
-  抛出 `DataError('invalid_data')`。嵌套 —— 无论是通过 `tx` 还是从 `fn` 内部再次触达
+  成 `DataError`）。事务一旦 settle，`tx` 立即失效 —— 之后再对留存的 `tx` 引用调用
+  `query()`、`run()` 或 `transaction()` 都会抛出 `DataError('invalid_data')`。嵌套 —— 无论是通过
+  `tx` 还是从 `fn` 内部再次触达
   `data.native` 发起的第二次 `transaction()` 调用 —— 都会与嵌套的 model 写入一样被拒绝
   （`DataError('invalid_data')`，"nested SQLite transactions are not supported"）：SQLite 每个
   连接只有一个写者，第一个事务提交前第二个无法开启。
@@ -120,6 +122,8 @@ await data.native.query('SELECT * FROM post_row'); // [{ id: 'p1', title: 'Hello
 await data.native.transaction(async (tx) => {
   await tx.run('INSERT INTO post_row (id, title) VALUES (?, ?)', ['p2', 'Committed']);
 }); // 提交；若回调抛错则回滚并原样重新抛出回调自己的错误
+
+await data.native.run('VACUUM'); // 顶层 native 语句使用 SQLite autocommit
 
 await data.close(); // 幂等
 await data.close(); // 空操作

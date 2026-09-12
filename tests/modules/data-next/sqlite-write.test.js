@@ -413,16 +413,22 @@ describe('sqlite ModelStore write slice', () => {
     await session.close();
   });
 
-  test('maps a syntax error inside an owner transaction to a DataError, not a raw SQLiteError', async () => {
+  test('rethrows a driver error raised directly on the transaction handle by identity, unmapped', async () => {
+    // `owner.run()` itself only normalizes its own BEGIN/COMMIT/ROLLBACK failures (see
+    // transaction.ts's `#execute()`); an error the operation raises - including a raw SQLiteError
+    // hit by calling `transaction.run()` directly, bypassing native.ts's own `sqliteError()`
+    // mapping at the point of driver contact - passes through unchanged. `write.ts`'s own outer
+    // `catch { throw sqliteError(error) }` is what maps this for the real model-write path (see
+    // "maps driver failures only after the driver error itself is captured and asserted" above).
     const session = await openSqliteSession({ name: 'test', dialect: 'sqlite', file: fixture() });
     const owner = session.transactionOwner();
 
-    await expect(
-      owner.run((transaction) => transaction.run('not valid sql')),
-    ).rejects.toMatchObject({ code: 'invalid_data', cause: expect.any(Error) });
+    await expect(owner.run((transaction) => transaction.run('not valid sql'))).rejects.toEqual(
+      expect.objectContaining({ name: 'SQLiteError' }),
+    );
     await expect(
       owner.run((transaction) => transaction.run('SELECT * FROM no_such_table')),
-    ).rejects.toMatchObject({ code: 'invalid_data', cause: expect.any(Error) });
+    ).rejects.toEqual(expect.objectContaining({ name: 'SQLiteError' }));
     await session.close();
   });
 

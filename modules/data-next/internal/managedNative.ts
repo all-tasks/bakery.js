@@ -14,6 +14,7 @@
 // always-`unsupported` stand-in for that case instead of a facade here.
 
 import type { DataLifecycle } from './lifecycle.js';
+import { assertNativeParams, assertNativeSql } from './nativeArgs.js';
 import type { BackendSession, SqlNative } from './ports.js';
 
 function asSqlNative(session: BackendSession): SqlNative {
@@ -30,11 +31,18 @@ class ManagedSqlNative implements SqlNative {
     this.#lifecycle = lifecycle;
   }
 
+  /** Validates `sql`/`params` before acquiring a session lease, so a bad argument throws
+   *  synchronously - matching the adapter facade's own contract (see adapters/sqlite/native.ts) -
+   *  instead of becoming a rejected promise from inside `withSession()`'s async boundary. */
   query(sql: string, params?: readonly unknown[]): Promise<readonly Record<string, unknown>[]> {
+    assertNativeSql(sql);
+    assertNativeParams(params);
     return this.#lifecycle.withSession((session) => asSqlNative(session).query(sql, params));
   }
 
   run(sql: string, params?: readonly unknown[]): Promise<void> {
+    assertNativeSql(sql);
+    assertNativeParams(params);
     return this.#lifecycle.withSession((session) => asSqlNative(session).run(sql, params));
   }
 
