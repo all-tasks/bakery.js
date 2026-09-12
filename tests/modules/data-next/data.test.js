@@ -14,6 +14,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import Data, { DataError } from '../../../modules/data-next/index.js';
 import { setOpenerForTesting } from '../../../modules/data-next/internal/openers.js';
+import Model from '../../../modules/data-next/Model.js';
 
 describe('Data - construction is zero I/O', () => {
   test('constructing with a valid sqlite config does not open anything', () => {
@@ -87,8 +88,16 @@ describe('Data - open() before use', () => {
 describe('Data - model() declaration', () => {
   test('is synchronous and callable before open()', () => {
     const data = new Data({ name: 'sql', dialect: 'sqlite', file: ':memory:' });
-    expect(data.model('post', { fields: { title: 'string' } })).toBeUndefined();
+    expect(data.model('post', { fields: { title: 'string' } })).toBeInstanceOf(Model);
     expect(data.state).toBe('configured');
+  });
+
+  test('a Model command before open() rejects with not_connected', async () => {
+    const data = new Data({ name: 'sql', dialect: 'sqlite', file: ':memory:' });
+    const post = data.model('post', { fields: { title: 'string' } });
+    await expect(post.create({ title: 'not connected' })).rejects.toMatchObject({
+      code: 'not_connected',
+    });
   });
 
   test('declaring the same model name twice throws synchronously, even if identical', () => {

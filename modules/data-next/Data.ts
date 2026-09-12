@@ -2,19 +2,20 @@
 // awaitable open()/close() lifecycle. Construction only validates and stores configuration - zero
 // I/O until open() runs (see internal/lifecycle.ts's DataLifecycle, the single point that owns
 // state and gates native/raw access). model() declares models synchronously and may be called
-// before or after open() (see internal/declaration.ts); it does not return a usable Model yet -
-// see this module's README for what the current increment does and does not implement.
+// before or after open() (see internal/declaration.ts); its returned Model binds on first command.
 //
 // A Bakery-driven awaitable close callback (registering `Data#close` with a host lifecycle so a
 // shutting-down Bakery can await it) is deferred until Bakery grows that lifecycle API - see this
 // module's README, "Not implemented yet".
 
 import { DataError } from './errors.js';
+import { createContextStep } from './internal/context.js';
 import { declareModel } from './internal/declaration.js';
 import { DataLifecycle } from './internal/lifecycle.js';
 import { ManagedSqlNative } from './internal/managedNative.js';
 import { establishSession } from './internal/openers.js';
 import type { MongoNative, SqlNative } from './internal/ports.js';
+import Model from './Model.js';
 import type { DataConfig, FieldsDef, IndexDefinition } from './types.js';
 
 interface ModelDeclaration {
@@ -88,7 +89,7 @@ function buildUnsupportedMongoNative(): MongoNative {
 class Data {
   readonly #config: DataConfig;
   readonly #lifecycle = new DataLifecycle();
-  readonly #models = new Map<string, ReturnType<typeof declareModel>>();
+  readonly #models = new Map<string, Model>();
   readonly #nativeFacade: SqlNative | MongoNative;
 
   constructor(config: DataConfig) {
@@ -114,14 +115,17 @@ class Data {
     return this;
   }
 
-  /** Synchronous, zero-I/O model declaration - may be called before or after `open()`. A model
-   *  name may only be declared once per `Data` instance; declaring it again (even identically)
-   *  throws synchronously. Does not yet return a usable `Model` - see this module's README. */
-  model(name: string, definition: ModelDeclaration): void {
+  model(name: string, definition: ModelDeclaration): Model {
     if (this.#models.has(name)) {
       throw new TypeError(`model "${name}" is already declared on this Data instance`);
     }
-    this.#models.set(name, declareModel(name, definition));
+    const model = new Model(declareModel(name, definition), this.#lifecycle);
+    this.#models.set(name, model);
+    return model;
+  }
+
+  context(options: { readonly as?: string } = {}) {
+    return createContextStep(this.#config.name, this.#models, options);
   }
 
   /** Returns the lifecycle-owned native facade - stable across calls, but every one of its

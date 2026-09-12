@@ -1,0 +1,60 @@
+import type { Step } from '#lib/types';
+
+import type Model from '../Model.js';
+
+interface ContextOptions {
+  readonly as?: string;
+}
+
+const RESERVED_KEYS = new Set([
+  'req',
+  'request',
+  'response',
+  'steps',
+  'route',
+  'throw',
+  'next',
+  'provide',
+]);
+
+function assertKey(key: unknown): asserts key is string {
+  if (typeof key !== 'string' || !key || RESERVED_KEYS.has(key) || key in Object.prototype) {
+    throw new TypeError('context key must be a safe, non-reserved string');
+  }
+}
+
+function commands(model: Model): object {
+  return Object.freeze({
+    create: model.create.bind(model),
+    findById: model.findById.bind(model),
+    findOne: model.findOne.bind(model),
+    findMany: model.findMany.bind(model),
+    updateById: model.updateById.bind(model),
+    deleteById: model.deleteById.bind(model),
+  });
+}
+
+function createContextStep(
+  name: string,
+  models: ReadonlyMap<string, Model>,
+  options: ContextOptions = {},
+): Step {
+  if (typeof options !== 'object' || options === null || Array.isArray(options)) {
+    throw new TypeError('context options must be an object');
+  }
+  if (Object.keys(options).some((key) => key !== 'as')) {
+    throw new TypeError('context options only support "as"');
+  }
+  const key = options.as ?? name;
+  assertKey(key);
+  const view = Object.freeze(
+    Object.fromEntries([...models].map(([modelName, model]) => [modelName, commands(model)])),
+  );
+  return (context) => {
+    context.provide(key, view).seal();
+    return context.steps.next();
+  };
+}
+
+export type { ContextOptions };
+export { createContextStep };

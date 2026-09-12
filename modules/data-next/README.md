@@ -1,7 +1,7 @@
 # Data module
 
 > **Status**: incremental implementation. This README describes only what is actually implemented
-> today. See `docs.local/V0911-data-next-inc5-implementation.md` for the current increment's
+> today. See `docs.local/V0911-data-next-inc6-implementation.md` for the current increment's
 > report; earlier reports cover what came before it.
 
 `modules/data-next` gives an application a `Data` instance: one configured backend resource
@@ -31,9 +31,13 @@ Available now:
 - `await data.open()` - establishes the backend session.
 - `await data.close()` - idempotent, and terminal: a closed `Data` instance cannot be reopened.
   Always available, including while an `open()` call is still in flight.
-- `data.model(name, definition)` - synchronous, zero I/O, callable before or after `open()`. A
-  model name may be declared once per `Data` instance; a duplicate (even identical) declaration
-  throws synchronously. Does **not** yet return a usable model object - see below.
+- `data.model(name, definition)` - synchronous, zero I/O, callable before or after `open()`. It
+  returns one public `Model` handle. A model name may be declared once per `Data` instance; a
+  duplicate (even identical) declaration throws synchronously. The handle binds and prepares its
+  store on its first command, so a command before `open()` rejects with `not_connected`.
+- `data.context({ as? })` - returns a Step that injects frozen, command-only model views. Its
+  default key is `data.name`; `as` selects another safe, non-reserved key. A key already present on
+  a request context is rejected rather than silently replaced.
 - `data.native` / `data.raw` - available only after `open()`; throw `DataError('not_connected')`
   before open, after close, or during open/close in progress. Reading `data.native` returns a
   stable, lifecycle-owned facade whose methods each re-check that same gate on every call - a
@@ -93,15 +97,11 @@ matter which entry point ran it:
 
 Not implemented yet:
 
-- A public `Model` object remains unavailable. SQLite has internal prepare/read/write support, an
-  adapter-owned transaction coordinator, and now managed native SQL, but there is still no portable
-  model object to call `find`/`insert`/etc. on.
 - PostgreSQL and MongoDB sessions. Their config shapes validate, but `open()` throws
   `DataError('unsupported')`.
 - Observability: `native` calls do not emit metadata-only observation events yet (see
   `internal/ports.ts`'s `Observer` placeholder) - this is deferred, broader Bakery lifecycle and
   observability work, not something this increment wires up.
-- Request-context injection (`data.context()`/`context.data`).
 - A host-driven, awaitable close callback (e.g. `open({ closeWith })` registering `Data#close`
   with a Bakery instance so a shutting-down Bakery can await it before exiting). This needs a
   Bakery-side lifecycle API - an awaitable close-callback registry - that does not exist yet;
@@ -114,36 +114,38 @@ Not implemented yet:
 import Data, { DataError } from '#modules/data-next';
 
 const data = new Data({ name: 'demo', dialect: 'sqlite', file: ':memory:' });
-
-// model() is synchronous and works before open() - no driver is touched.
-data.model('post', {
-  fields: { title: 'string', published: 'boolean' },
-});
-
-// native/raw throw DataError('not_connected') before open().
-try {
-  data.native;
-} catch (error) {
-  console.log(error instanceof DataError, error.code); // true 'not_connected'
-}
+const posts = data.model('post', { fields: { title: 'string', published: 'boolean' } });
 
 await data.open();
 
-data.raw; // the bun:sqlite Database instance - final, read-only escape hatch
-
-await data.native.run('CREATE TABLE post_row (id TEXT PRIMARY KEY, title TEXT)');
-await data.native.run('INSERT INTO post_row (id, title) VALUES (?, ?)', ['p1', 'Hello']);
-await data.native.query('SELECT * FROM post_row'); // [{ id: 'p1', title: 'Hello' }] - driver shape
-
-await data.native.transaction(async (tx) => {
-  await tx.run('INSERT INTO post_row (id, title) VALUES (?, ?)', ['p2', 'Committed']);
-}); // commits; callback errors keep identity after successful cleanup; failed cleanup returns DataError
-
-await data.native.run('VACUUM'); // top-level native statements use SQLite autocommit
+const created = await posts.create({ title: 'Hello', published: false });
+await posts.findById(created.id);
+await posts.findOne({ where: { title: 'Hello' } });
+await posts.findMany({ where: { published: false }, orderBy: { createdAt: 'desc' }, limit: 20 });
+await posts.updateById(created.id, { published: true }, { revision: created.revision });
+await posts.deleteById(created.id);
 
 await data.close(); // idempotent
-await data.close(); // no-op
 ```
+
+`create`, `findById`, `findOne`, `findMany`, `updateById`, and `deleteById` are all async. Every
+created row has framework-owned `id`, `revision` (initially `1`), `createdAt`, and `updatedAt`.
+Timestamps are epoch milliseconds. `id` uses UUIDv7 where Bun provides it, or a lexically
+time-ordered timestamp plus a random UUID fallback. Applications may not supply or patch system
+fields. Declared values are strict: strings, finite numbers, booleans, JSON values, string arrays,
+and nullable `null` are accepted; unknown fields, inherited/non-plain inputs, `undefined`,
+functions, symbols, BigInts, non-finite numbers, and circular JSON values reject with `invalid_data`.
+
+```ts
+bakery.add(data.context());
+bakery.add(async (context) => {
+  await context.demo.post.findMany({ where: { published: true } });
+});
+```
+
+The context view uses declared model names directly (`context.demo.post`), is frozen, and exposes
+only the six Model commands. It never contains `native` or `raw`; duplicate or framework-owned
+keys are errors.
 
 This follows the same walkthrough as `demos/18.data-next/index.js` - run it directly:
 
@@ -161,6 +163,9 @@ bun demos/18.data-next/index.js
 - `close()` never throws for being called more than once; it is safe to call defensively (e.g. in a
   `finally` block) even if `open()` was never called.
 - Declaring a duplicate model name throws `TypeError` synchronously, from `data.model()` itself.
+- Invalid Model data rejects with `DataError('invalid_data')`. `updateById()` rejects missing rows
+  with `not_found`, and an unsuccessful expected revision with `conflict`; `deleteById()` instead
+  returns `false` for an absent row.
 
 ### Internal SQLite where semantics
 
