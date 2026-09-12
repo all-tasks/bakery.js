@@ -4,7 +4,6 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { sqliteError } from '../../../modules/data-next/adapters/sqlite/errors.js';
 import { openSqliteSession } from '../../../modules/data-next/adapters/sqlite/open.js';
-import { DataError } from '../../../modules/data-next/errors.js';
 import { declareModel } from '../../../modules/data-next/internal/declaration.js';
 
 const directories = [];
@@ -200,13 +199,9 @@ describe('sqlite ModelStore read slice', () => {
     }
   });
 
-  test('keeps managed native methods honestly unsupported', async () => {
+  test('managed native query() executes real SQL (full behavior in sqlite-native.test.js)', async () => {
     const session = await openSqliteSession({ name: 'test', dialect: 'sqlite', file: fixture() });
-    await expect(session.native.query('SELECT 1')).rejects.toBeInstanceOf(DataError);
-    await expect(session.native.run('SELECT 1')).rejects.toMatchObject({ code: 'unsupported' });
-    await expect(session.native.transaction(async () => session.native)).rejects.toMatchObject({
-      code: 'unsupported',
-    });
+    expect(await session.native.query('SELECT 1 AS value')).toEqual([{ value: 1 }]);
     await session.close();
   });
 

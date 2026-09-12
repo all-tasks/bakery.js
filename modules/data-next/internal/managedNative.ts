@@ -14,7 +14,7 @@
 // always-`unsupported` stand-in for that case instead of a facade here.
 
 import type { DataLifecycle } from './lifecycle.js';
-import type { BackendSession, PortableRow, SqlNative } from './ports.js';
+import type { BackendSession, SqlNative } from './ports.js';
 
 function asSqlNative(session: BackendSession): SqlNative {
   if (session.kind === 'mongo') {
@@ -30,7 +30,7 @@ class ManagedSqlNative implements SqlNative {
     this.#lifecycle = lifecycle;
   }
 
-  query(sql: string, params?: readonly unknown[]): Promise<readonly PortableRow[]> {
+  query(sql: string, params?: readonly unknown[]): Promise<readonly Record<string, unknown>[]> {
     return this.#lifecycle.withSession((session) => asSqlNative(session).query(sql, params));
   }
 

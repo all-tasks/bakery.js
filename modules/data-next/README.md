@@ -1,8 +1,8 @@
 # Data module
 
 > **Status**: incremental implementation. This README describes only what is actually implemented
-> today. See `docs.local/V0911-data-next-inc4-fix1.md` for the current increment's report; earlier
-> reports cover what came before it.
+> today. See `docs.local/V0911-data-next-inc5-implementation.md` for the current increment's
+> report; earlier reports cover what came before it.
 
 `modules/data-next` gives an application a `Data` instance: one configured backend resource
 (SQLite today; PostgreSQL and MongoDB are declared but not yet implemented) with an explicit,
@@ -39,16 +39,62 @@ Available now:
   stable, lifecycle-owned facade whose methods each re-check that same gate on every call - a
   reference read while `open` is rejected just like a fresh read would be once `close()` starts,
   instead of only the read that produced it staying gated. For SQLite, `data.raw` is the
-  `bun:sqlite` `Database` instance; `data.native.query/run/transaction` exist (so the shape is
-  fixed) but currently reject with `DataError('unsupported')` - no query execution is implemented
-  yet.
+  `bun:sqlite` `Database` instance - the final, read-only escape hatch; callers must not close it
+  or otherwise invalidate `Data`-managed connection state.
+- `data.native.query(sql, params?)` / `data.native.run(sql, params?)` (SQLite) - execute arbitrary
+  SQL against the same connection and the same single transaction coordinator model writes use
+  (see "Internal SQLite transaction sharing" below). `sql` must be a non-empty string and `params`,
+  if given, an array of bindable values (`string | number | boolean | bigint | null | Uint8Array`);
+  either mistake throws synchronously, before any driver call. `query()` returns rows exactly as
+  the driver produced them - plain `Record<string, unknown>`, **not** a model-decoded row - since
+  native SQL is arbitrary and unmodeled (a `boolean` field comes back as SQLite's own `0`/`1`, for
+  example). `run()` returns nothing. Both map driver failures the same way model writes do - see
+  "Error semantics" below.
+- `data.native.transaction(fn)` (SQLite) - runs `fn` in one real transaction. `fn` receives its own
+  `tx` (the same `query`/`run`/`transaction` shape) bound to that transaction; use `tx`, not the
+  outer `data.native`, for statements that must land inside it. The transaction commits only after
+  `fn`'s returned promise settles; any rejection - including one thrown after an `await` - rolls
+  the whole transaction back and rethrows `fn`'s own error **unchanged** (never swallowed, never
+  rewritten to a `DataError`). `tx` becomes stale the instant the transaction settles - any further
+  call on a `tx` reference kept past that point throws `DataError('invalid_data')`. Nesting - a
+  second `transaction()` call made from inside `fn`, whether through `tx` or by reaching back into
+  `data.native` - is rejected the same way a nested model write is (`DataError('invalid_data')`,
+  "nested SQLite transactions are not supported"); SQLite has one writer per connection, so a
+  second transaction cannot open until the first commits.
+
+### Internal SQLite transaction sharing
+
+`data.native`'s SQLite implementation and the internal model-write path share the exact same
+per-session transaction coordinator - there is deliberately no second one. A `native.query()`/
+`run()`/`transaction()` call queues behind whatever transaction (native or model-write) is
+currently open on that connection instead of racing it; SQLite only ever has one writer per
+connection, so this is what lets native SQL and model writes interleave safely.
+
+### Error semantics for managed native SQL
+
+`native.query/run/transaction` normalize SQLite driver failures through the same mapping model
+writes use, and do so at the same point regardless of which of the three methods (or `tx` inside a
+transaction) touched the driver - the same bad SQL always produces the same `DataError` code no
+matter which entry point ran it:
+
+- A lock held by another connection (`SQLITE_BUSY`/`SQLITE_LOCKED`) maps to `DataError('busy')`.
+- A unique/primary-key constraint violation maps to `DataError('unique_violation')`.
+- Anything else the driver rejects - including a plain syntax error, which SQLite reports with no
+  `code` at all - maps to `DataError('invalid_data')` with the original error as `cause`.
+- A non-driver error (a synchronous validation `TypeError`, a stale-handle `DataError`, or `fn`'s
+  own thrown error inside `transaction()`) is never touched by this mapping and reaches the caller
+  exactly as thrown.
 
 Not implemented yet:
 
-- A public `Model` object remains unavailable. SQLite has internal prepare/read/write support and
-  an adapter-owned transaction coordinator, but managed native operations remain unsupported.
+- A public `Model` object remains unavailable. SQLite has internal prepare/read/write support, an
+  adapter-owned transaction coordinator, and now managed native SQL, but there is still no portable
+  model object to call `find`/`insert`/etc. on.
 - PostgreSQL and MongoDB sessions. Their config shapes validate, but `open()` throws
   `DataError('unsupported')`.
+- Observability: `native` calls do not emit metadata-only observation events yet (see
+  `internal/ports.ts`'s `Observer` placeholder) - this is deferred, broader Bakery lifecycle and
+  observability work, not something this increment wires up.
 - Request-context injection (`data.context()`/`context.data`).
 - A host-driven, awaitable close callback (e.g. `open({ closeWith })` registering `Data#close`
   with a Bakery instance so a shutting-down Bakery can await it before exiting). This needs a
@@ -77,15 +123,17 @@ try {
 
 await data.open();
 
-try {
-  data.raw; // the bun:sqlite Database instance
-  await data.native.query('SELECT 1'); // not implemented yet
-} catch (error) {
-  console.log(error instanceof DataError, error.code); // true 'unsupported'
-} finally {
-  await data.close(); // idempotent
-}
+data.raw; // the bun:sqlite Database instance - final, read-only escape hatch
 
+await data.native.run('CREATE TABLE post_row (id TEXT PRIMARY KEY, title TEXT)');
+await data.native.run('INSERT INTO post_row (id, title) VALUES (?, ?)', ['p1', 'Hello']);
+await data.native.query('SELECT * FROM post_row'); // [{ id: 'p1', title: 'Hello' }] - driver shape
+
+await data.native.transaction(async (tx) => {
+  await tx.run('INSERT INTO post_row (id, title) VALUES (?, ?)', ['p2', 'Committed']);
+}); // commits; a callback that throws rolls back and rethrows its own error unchanged
+
+await data.close(); // idempotent
 await data.close(); // no-op
 ```
 

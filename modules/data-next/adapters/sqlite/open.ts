@@ -1,7 +1,6 @@
 // Establishes a `bun:sqlite` session for one Data instance and composes its private ModelStore
-// seam. The store composes prepare/read/write; managed-native operations remain honest unsupported
-// placeholders. `open.ts` only loads/configures the driver and composes ports; it must never grow
-// CRUD logic itself.
+// seam plus the managed native SQL facade. `open.ts` only loads/configures the driver and composes
+// ports; it must never grow CRUD or native-SQL logic itself - see write.ts/read.ts/native.ts.
 //
 // `bun:sqlite` is loaded with a dynamic import (value-level) behind a type-only import (type-
 // level, erased at compile time) so this file never forces a top-level `bun:sqlite` resolution -
@@ -9,15 +8,14 @@
 
 import type { Database as SqliteDatabase } from 'bun:sqlite';
 
-import { DataError } from '../../errors.js';
 import type {
   BackendSession,
   ModelStore,
   NormalizedModelDefinition,
-  SqlNative,
 } from '../../internal/ports.js';
 import { resolveQuery, resolveWhere } from '../../internal/query.js';
 import type { SqliteConfig } from '../../types.js';
+import { buildSqliteNative } from './native.js';
 import { buildReadPort } from './read.js';
 import { ensure } from './schema.js';
 import { SqliteTransactionOwner } from './transaction.js';
@@ -31,24 +29,6 @@ import { buildWritePort } from './write.js';
 type SqliteSession = Extract<BackendSession, { readonly kind: 'sqlite' }> & {
   transactionOwner(): SqliteTransactionOwner;
 };
-
-function notImplemented(operation: string): never {
-  throw new DataError(
-    'unsupported',
-    `Data native.${operation}() is not implemented yet (planned for a later data-next increment)`,
-  );
-}
-
-// `SqlNative`'s methods are declared `Promise`-returning (see internal/ports.ts), so the stub
-// rejects rather than throwing synchronously - a caller doing `await data.native.query(...)` gets
-// a rejected promise either way, but one that does not also break a bare (non-awaited) call.
-function buildNative(): SqlNative {
-  return {
-    query: async () => notImplemented('query'),
-    run: async () => notImplemented('run'),
-    transaction: async () => notImplemented('transaction'),
-  };
-}
 
 function buildStore(
   database: SqliteDatabase,
@@ -83,7 +63,7 @@ async function openSqliteSession(config: SqliteConfig): Promise<SqliteSession> {
 
   return Object.freeze({
     kind: 'sqlite' as const,
-    native: buildNative(),
+    native: buildSqliteNative(transactions),
     raw: database,
     transactionOwner: () => transactions,
     bindModel: (definition: NormalizedModelDefinition) =>

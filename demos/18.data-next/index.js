@@ -1,8 +1,9 @@
 #!/usr/bin/env bun
-// modules/data-next INC-2 walkthrough: construct (zero I/O) -> reject use before open() -> open a
-// real sqlite session -> declare a model (synchronous, no I/O) -> managed-native operations are
-// honestly unsupported this increment -> manual close() (idempotent). Uses `:memory:`, so the
-// process leaves no files behind.
+// modules/data-next INC-5 walkthrough: construct (zero I/O) -> reject use before open() -> open a
+// real sqlite session -> declare a model (synchronous, no I/O, not yet a usable public Model) ->
+// managed native SQL for real: run() builds a table, query() reads rows back, transaction() commits
+// and rolls back a real transaction -> the raw escape hatch (read-only usage) -> manual close()
+// (idempotent). Uses `:memory:`, so the process leaves no files behind.
 //
 // Host-driven shutdown (a Bakery instance awaiting Data#close() as part of its own shutdown
 // sequence) is not implemented yet - see this module's README, "Not implemented yet" - so this
@@ -27,12 +28,58 @@ data.model('post', {
     published: 'boolean',
   },
 });
-console.info('declared model "post" (no driver touched)');
+console.info('declared model "post" (no driver touched; no public Model yet - see README)');
 
 console.info('--- open() ---');
 await data.open();
 console.info(`open: state="${data.state}"`);
 console.info(`raw is available: ${data.raw !== undefined}`);
+
+console.info('--- managed native run(): build a table ---');
+await data.native.run('CREATE TABLE post (id TEXT PRIMARY KEY, title TEXT, published INTEGER)');
+console.info('created table "post" via native.run()');
+
+console.info('--- managed native run(): insert a row with bound parameters ---');
+await data.native.run('INSERT INTO post (id, title, published) VALUES (?, ?, ?)', [
+  'p1',
+  'Hello, native SQL',
+  1,
+]);
+console.info('inserted one row via native.run()');
+
+console.info('--- managed native query(): read rows back (driver shape, not model-decoded) ---');
+const rows = await data.native.query('SELECT * FROM post ORDER BY id');
+console.info(`read back ${rows.length} row(s): ${JSON.stringify(rows[0])}`);
+console.info('note: "published" is the raw driver value 1, not a decoded boolean - see README');
+
+console.info('--- managed native transaction(): commits when the callback resolves ---');
+await data.native.transaction(async (tx) => {
+  await tx.run('INSERT INTO post (id, title, published) VALUES (?, ?, ?)', [
+    'p2',
+    'Committed row',
+    0,
+  ]);
+});
+console.info(`row count after commit: ${(await data.native.query('SELECT * FROM post')).length}`);
+
+console.info('--- managed native transaction(): rolls back when the callback throws ---');
+try {
+  await data.native.transaction(async (tx) => {
+    await tx.run('INSERT INTO post (id, title, published) VALUES (?, ?, ?)', [
+      'p3',
+      'Rolled back row',
+      0,
+    ]);
+    throw new Error('deliberate failure to demonstrate rollback');
+  });
+} catch (error) {
+  console.info(
+    `transaction rejected as expected, error passed through unchanged: ${error.message}`,
+  );
+}
+console.info(
+  `row count after rollback (unchanged): ${(await data.native.query('SELECT * FROM post')).length}`,
+);
 
 console.info('--- declaring the same model twice throws synchronously ---');
 try {
@@ -41,12 +88,9 @@ try {
   console.info(`rejected as expected: ${error instanceof TypeError}`);
 }
 
-console.info('--- managed native operations are stubs this increment, not silently missing ---');
-try {
-  await data.native.query('SELECT 1');
-} catch (error) {
-  console.info(`honestly unsupported: ${error instanceof DataError} (${error.code})`);
-}
+console.info('--- data.raw: the final read-only escape hatch (bun:sqlite Database) ---');
+const rawCount = data.raw.query('SELECT COUNT(*) AS count FROM post').get();
+console.info(`raw.query() sees the same rows native SQL wrote: count=${rawCount.count}`);
 
 console.info('--- manual close() (idempotent) ---');
 await data.close();
@@ -55,4 +99,5 @@ await data.close();
 console.info('second close() was a no-op, as expected');
 
 console.info('note: host-shutdown integration is not implemented yet.');
+console.info('note: a public Model object and observer/metadata events are not implemented yet.');
 console.info('done (sqlite :memory: database closed, no files left behind).');

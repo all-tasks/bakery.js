@@ -104,8 +104,13 @@ interface SchemaReport {
 // the call shape is fixed here so every adapter targets the same contract from day one.
 // ---------------------------------------------------------------------------------------------
 
+/** `query()` returns rows exactly as the driver produced them - `Record<string, unknown>`, not
+ *  `PortableRow` - because managed native SQL is arbitrary and unmodeled: there is no field
+ *  metadata to decode against (which model, if any, the caller meant is not knowable here). This
+ *  is a deliberate, INC-5 divergence from the rest of this file's portable/decoded types - see
+ *  adapters/sqlite/native.ts for the implementation this shape targets. */
 interface SqlNative {
-  query(sql: string, params?: readonly unknown[]): Promise<readonly PortableRow[]>;
+  query(sql: string, params?: readonly unknown[]): Promise<readonly Record<string, unknown>[]>;
   run(sql: string, params?: readonly unknown[]): Promise<void>;
   transaction<T>(fn: (tx: SqlNative) => Promise<T>): Promise<T>;
 }

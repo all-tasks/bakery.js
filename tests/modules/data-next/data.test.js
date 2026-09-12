@@ -130,10 +130,10 @@ describe('Data - open()/close() lifecycle', () => {
     await expect(data.open()).rejects.toThrow(/already open/);
   });
 
-  test('managed native operations are honestly unsupported this increment, not silently missing', async () => {
+  test('managed native query() executes real SQL (full behavior in sqlite-native.test.js)', async () => {
     const data = new Data({ name: 'sql', dialect: 'sqlite', file: ':memory:' });
     await data.open();
-    await expect(data.native.query('SELECT 1')).rejects.toThrow(DataError);
+    expect(await data.native.query('SELECT 1 AS value')).toEqual([{ value: 1 }]);
     await data.close();
   });
 });
