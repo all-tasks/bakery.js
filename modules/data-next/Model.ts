@@ -1,13 +1,19 @@
-// Type-only surface for `Model`. The runtime class, its constructor token, and `createModel()` -
-// the one function that can actually build an instance - live in `internal/model.ts`, imported by
-// `Data.ts` alone (see that module for the real implementation and the token-gate comment). This
-// file exports no runtime value on purpose: a value export here, next to the class's own
-// documented name, would be exactly the "legitimate-looking" deep import that lets any caller
-// bypass `Data#model()` and its bookkeeping (declared-name tracking, shared lifecycle) entirely.
-// `internal/context.ts` and this module's `Data.ts` both import only the type from here.
-export type {
-  Model,
-  Model as default,
-  ModelDependencies,
-  UpdateOptions,
-} from './internal/model.js';
+// Type-only public surface for `Model`. The runtime class, its constructor token, and the factory
+// that can build an instance are all private to `Data.ts`'s module scope - `Data#model()` is the
+// only way to obtain a `Model`, and nothing outside `Data.ts` can name or construct the class.
+// This file exists purely so other modules (`internal/context.ts`, this module's tests) can name
+// the instance shape; it has no runtime export at all - `import`ing it at runtime yields an empty
+// module, so there is no deep path here to bypass `Data#model()`.
+
+import type { PortableRow } from './internal/ports.js';
+
+interface Model {
+  create(input: unknown): Promise<PortableRow>;
+  findById(id: unknown): Promise<PortableRow | null>;
+  findOne(query: unknown): Promise<PortableRow | null>;
+  findMany(query?: unknown): Promise<readonly PortableRow[]>;
+  updateById(id: unknown, patch: unknown, options?: unknown): Promise<PortableRow>;
+  deleteById(id: unknown): Promise<boolean>;
+}
+
+export type { Model, Model as default };

@@ -3,7 +3,7 @@ import { afterEach, describe, expect, test } from 'bun:test';
 import Data, { DataError } from '../../../modules/data-next/index.js';
 import { declareModel } from '../../../modules/data-next/internal/declaration.js';
 import { DataLifecycle } from '../../../modules/data-next/internal/lifecycle.js';
-import { createModel } from '../../../modules/data-next/internal/model.js';
+import { setOpenerForTesting } from '../../../modules/data-next/internal/openers.js';
 
 const openData = async () => {
   const data = new Data({ name: 'data', dialect: 'sqlite', file: ':memory:' });
@@ -41,10 +41,9 @@ describe('data-next Model', () => {
     await data?.close();
   });
 
-  test('uses an internal deterministic clock and id seam', async () => {
-    const lifecycle = new DataLifecycle();
+  test('assembles a created row with an id, matching timestamps, and revision 1', async () => {
     const inserted = [];
-    await lifecycle.open(async () => ({
+    const restoreOpener = setOpenerForTesting('sqlite', async () => ({
       bindModel: () => ({
         prepare: async () => ({ ok: true, warnings: [] }),
         insert: async (row) => {
@@ -57,24 +56,25 @@ describe('data-next Model', () => {
       native: {},
       raw: null,
     }));
-    const model = createModel(declareModel('clocked', { fields: { name: 'string' } }), lifecycle, {
-      createId: () => 'fixed-id',
-      now: () => 123,
-    });
-    await expect(model.create({ name: 'Ada' })).resolves.toMatchObject({
-      id: 'fixed-id',
-      createdAt: 123,
-      revision: 1,
-      updatedAt: 123,
-    });
-    expect(inserted).toHaveLength(1);
-    await lifecycle.close();
+    try {
+      data = new Data({ name: 'clocked', dialect: 'sqlite', file: ':memory:' });
+      const model = data.model('clocked', { fields: { name: 'string' } });
+      await data.open();
+      const created = await model.create({ name: 'Ada' });
+      expect(created).toMatchObject({ name: 'Ada', revision: 1 });
+      expect(typeof created.id).toBe('string');
+      expect(created.id.length).toBeGreaterThan(0);
+      expect(Number.isSafeInteger(created.createdAt)).toBe(true);
+      expect(created.updatedAt).toBe(created.createdAt);
+      expect(inserted).toHaveLength(1);
+    } finally {
+      restoreOpener();
+    }
   });
 
   test('resolves queries exactly once, in Model, above an adapter-neutral fake store', async () => {
-    const lifecycle = new DataLifecycle();
     const received = {};
-    await lifecycle.open(async () => ({
+    const restoreOpener = setOpenerForTesting('sqlite', async () => ({
       bindModel: () => ({
         prepare: async () => ({ ok: true, warnings: [] }),
         find: async (query) => {
@@ -87,32 +87,37 @@ describe('data-next Model', () => {
       native: {},
       raw: null,
     }));
-    const model = createModel(declareModel('probe', { fields: { name: 'string' } }), lifecycle);
+    try {
+      data = new Data({ name: 'probe', dialect: 'sqlite', file: ':memory:' });
+      const model = data.model('probe', { fields: { name: 'string' } });
+      await data.open();
 
-    // A resolved query is an already-parsed AST - `where` is an array of `{ field, op, value }`
-    // conditions, not the raw `{ name: 'ada' }` an application wrote. This fake store has no
-    // adapter code at all (no SQLite, no query.ts import of its own): if it ever received the raw
-    // shape instead, resolution would have leaked into (or been left to) some other layer, which
-    // is exactly what BLOCKER-1 forbids - every backend must receive the same already-resolved AST.
-    await model.findMany({ where: { name: 'ada' } });
-    expect(received.find).toEqual({
-      where: [{ field: 'name', op: 'eq', value: 'ada' }],
-      limit: 50,
-    });
+      // A resolved query is an already-parsed AST - `where` is an array of `{ field, op, value }`
+      // conditions, not the raw `{ name: 'ada' }` an application wrote. This fake store has no
+      // adapter code at all (no SQLite, no query.ts import of its own): if it ever received the
+      // raw shape instead, resolution would have leaked into (or been left to) some other layer,
+      // which is exactly what BLOCKER-1 forbids - every backend must receive the same
+      // already-resolved AST.
+      await model.findMany({ where: { name: 'ada' } });
+      expect(received.find).toEqual({
+        where: [{ field: 'name', op: 'eq', value: 'ada' }],
+        limit: 50,
+      });
 
-    await model.findById('ada');
-    expect(received.find).toEqual({
-      where: [{ field: 'id', op: 'eq', value: 'ada' }],
-      limit: 50,
-    });
+      await model.findById('ada');
+      expect(received.find).toEqual({
+        where: [{ field: 'id', op: 'eq', value: 'ada' }],
+        limit: 50,
+      });
 
-    await model.findOne({ where: { name: 'ada' } });
-    expect(received.find).toEqual({
-      where: [{ field: 'name', op: 'eq', value: 'ada' }],
-      limit: 50,
-    });
-
-    await lifecycle.close();
+      await model.findOne({ where: { name: 'ada' } });
+      expect(received.find).toEqual({
+        where: [{ field: 'name', op: 'eq', value: 'ada' }],
+        limit: 50,
+      });
+    } finally {
+      restoreOpener();
+    }
   });
 
   test('creates, reads, updates, and deletes complete rows', async () => {
@@ -444,10 +449,8 @@ describe('data-next Model', () => {
   });
 
   test('rejects malformed command arguments synchronously with TypeError, before any I/O', () => {
-    const model = createModel(
-      declareModel('probe', { fields: { name: 'string' } }),
-      new DataLifecycle(),
-    );
+    data = new Data({ name: 'probe', dialect: 'sqlite', file: ':memory:' });
+    const model = data.model('probe', { fields: { name: 'string' } });
     expect(() => model.create(null)).toThrow(TypeError);
     expect(() => model.findById(1)).toThrow(TypeError);
     expect(() => model.findOne({ where: {}, limit: 1 })).toThrow(TypeError);
@@ -457,10 +460,8 @@ describe('data-next Model', () => {
   });
 
   test('rejects malformed query DSL arguments synchronously with TypeError, before any I/O', () => {
-    const model = createModel(
-      declareModel('probe', { fields: { title: 'string' } }),
-      new DataLifecycle(),
-    );
+    data = new Data({ name: 'probe', dialect: 'sqlite', file: ':memory:' });
+    const model = data.model('probe', { fields: { title: 'string' } });
     expect(() => model.findMany({ limit: 'x' })).toThrow(TypeError);
     expect(() => model.findMany({ limit: 0 })).toThrow(TypeError);
     expect(() => model.findMany({ limit: 201 })).toThrow(TypeError);
@@ -477,10 +478,8 @@ describe('data-next Model', () => {
         this.a = 1;
       }
     }
-    const model = createModel(
-      declareModel('probe', { fields: { title: 'string' } }),
-      new DataLifecycle(),
-    );
+    data = new Data({ name: 'probe', dialect: 'sqlite', file: ':memory:' });
+    const model = data.model('probe', { fields: { title: 'string' } });
     for (const value of [new Date(), new Instance(), new Map()]) {
       expect(() => model.findMany(value)).toThrow(TypeError);
       expect(() => model.findMany({ where: value })).toThrow(TypeError);
@@ -490,10 +489,8 @@ describe('data-next Model', () => {
   });
 
   test('rejects malformed update options (shape and revision) synchronously with TypeError', () => {
-    const model = createModel(
-      declareModel('probe', { fields: { name: 'string' } }),
-      new DataLifecycle(),
-    );
+    data = new Data({ name: 'probe', dialect: 'sqlite', file: ':memory:' });
+    const model = data.model('probe', { fields: { name: 'string' } });
     expect(() => model.updateById('id', { name: 'x' }, { revision: 1.5 })).toThrow(TypeError);
     expect(() => model.updateById('id', { name: 'x' }, { revision: -1 })).toThrow(TypeError);
     expect(() => model.updateById('id', { name: 'x' }, { bogus: 1 })).toThrow(TypeError);
@@ -539,5 +536,15 @@ describe('data-next Model', () => {
     expect(
       () => new Ctor(declareModel('bypass', { fields: { name: 'string' } }), new DataLifecycle()),
     ).toThrow(TypeError);
+  });
+
+  test('internal/model.js is gone - there is no deep path to a constructible Model there', async () => {
+    await expect(import('../../../modules/data-next/internal/model.js')).rejects.toThrow();
+  });
+
+  test('Model.js exposes only types at runtime - no constructible export to deep-import', async () => {
+    const deepImport = await import('../../../modules/data-next/Model.js');
+    expect(Object.keys(deepImport)).toEqual([]);
+    expect(deepImport.default).toBeUndefined();
   });
 });

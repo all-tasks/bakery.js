@@ -13,7 +13,6 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import Data, { DataError } from '../../../modules/data-next/index.js';
-import Model from '../../../modules/data-next/internal/model.js';
 import { setOpenerForTesting } from '../../../modules/data-next/internal/openers.js';
 
 describe('Data - construction is zero I/O', () => {
@@ -88,7 +87,17 @@ describe('Data - open() before use', () => {
 describe('Data - model() declaration', () => {
   test('is synchronous and callable before open()', () => {
     const data = new Data({ name: 'sql', dialect: 'sqlite', file: ':memory:' });
-    expect(data.model('post', { fields: { title: 'string' } })).toBeInstanceOf(Model);
+    const post = data.model('post', { fields: { title: 'string' } });
+    expect(post).toEqual(
+      expect.objectContaining({
+        create: expect.any(Function),
+        findById: expect.any(Function),
+        findOne: expect.any(Function),
+        findMany: expect.any(Function),
+        updateById: expect.any(Function),
+        deleteById: expect.any(Function),
+      }),
+    );
     expect(data.state).toBe('configured');
   });
 
