@@ -1,41 +1,111 @@
 # Data 模块
 
-`modules/data-next` 提供一个 `Data` 实例：一个带显式、可 await 的 `open()`/`close()` 生命周期的
-后端资源。SQLite 已实现；PostgreSQL 和 MongoDB 的配置形状会校验，但尚未实现连接。
+> **状态**：增量实现。本 README 仅描述当前实际已实现的内容。当前增量报告见
+> `docs.local/V0911-data-next-inc6-implementation.md`；此前的报告记录了此前的内容。
+
+`modules/data-next` 为应用提供一个 `Data` 实例：一个已配置的后端资源（目前为 SQLite；PostgreSQL 和
+MongoDB 已声明但尚未实现），它具有显式、可 await 的 `open()`/`close()` 生命周期、同步模型声明，以及受管理的
+native API + raw-driver 逃生出口。构造绝不执行 I/O，只有 `open()` 会执行。
+
+## 设计目标
+
+- **一个 `Data` 实例 = 一个后端资源。** 不是连接注册表。
+- **显式生命周期。** 没有自动或惰性连接；`open()`/`close()` 是唯一的进入和退出方式。
+- **可移植的模型契约。** 声明在不同后端上保持相同；每个适配器负责在自己的 driver 上实现该契约。
+- **受管理的 native API + 最终 raw 逃生出口**，用于可移植契约无法表达的需求。
+- **适配器是纵向切片。** 每个后端拥有自己的 driver、schema 检查和 codec；在第二个关系型适配器真正需要之前，
+  不会预先构建共享的“通用 SQL”层。
+
+## 当前状态
+
+当前可用：
+
+- `new Data(config)`：同步、零 I/O。SQLite 的 `config` 为 `{ name, dialect: 'sqlite', file? }`（`file` 默认为
+  `:memory:`），或结构经校验的 `postgres`/`mongo` 形状（构造时接受；使用时抛错，见下文）。
+- `await data.open()`：建立后端会话。
+- `await data.close()`：幂等且终结；已关闭的 `Data` 实例不能重新打开。始终可用，包括 `open()` 调用仍在进行时。
+- `data.model(name, definition)`：同步、零 I/O，可在 `open()` 前后调用。它返回一个公开的 `Model` 句柄。一个模型
+  名称只能在每个 `Data` 实例上声明一次；重复声明（即使完全相同）会同步抛错。句柄会在首次命令时绑定并准备其 store，
+  因此在 `open()` 前调用命令会以 `not_connected` 拒绝。
+- `data.context({ as? })`：返回一个注入已冻结、仅命令模型视图的 Step。默认 key 为 `data.name`；`as` 选择另一个安全、
+  非保留 key。请求 context 中已经存在的 key 会被拒绝，而不会被静默替换。
+- `data.native` / `data.raw`：仅在 `open()` 后可用；在 open 前、close 后或 open/close 进行中会抛出
+  `DataError('not_connected')`。读取 `data.native` 会返回一个稳定的、由生命周期拥有的 facade，其每个方法都会在每次
+  调用时重新检查相同 gate——在 `open` 时读取的引用在 `close()` 开始后会和新的读取一样继续受 gate 约束，而不是只有
+  产生该引用的读取受约束。对于 SQLite，`data.raw` 是 `bun:sqlite` 的 `Database` 实例——最终的、只读的逃生出口；
+  调用方不得关闭它或以其他方式使 `Data` 管理的连接状态失效。
+- `data.native.query(sql, params?)` / `data.native.run(sql, params?)`（SQLite）：在与模型写入使用的相同连接和相同的
+  单事务协调器模型上执行任意 SQL（见下文“内部 SQLite 事务共享”）。顶层语句会与显式事务排队，但在 SQLite **自动提交**
+  模式下执行：它们不会开始 `BEGIN`，因此 `await data.native.run('VACUUM')` 等合法 native 语句可以工作。`sql` 必须是
+  非空字符串，`params`（如提供）必须是可绑定值的数组（`string | number | boolean | bigint | null | Uint8Array`）；任何
+  一个错误都会在任何 driver 调用前同步抛错。`query()` 完全按 driver 产出的方式返回行——普通的
+  `Record<string, unknown>`，**不是**模型解码后的行——因为 native SQL 是任意且未建模的（例如 `boolean` 字段会返回
+  SQLite 自己的 `0`/`1`）。`run()` 不返回任何内容。两者都以与模型写入相同的方式映射 driver 失败，见下文“错误语义”。
+- `data.native.transaction(fn)`（SQLite）：在一个真实事务中运行 `fn`。`fn` 收到它自己的 `tx`（与
+  `query`/`run`/`transaction` 具有相同形状），该 `tx` 绑定到该事务；必须使用 `tx`，而不是外部 `data.native`，来执行
+  必须落在事务内的语句。该事务仅在 `fn` 返回的 promise settle 后才提交；任何拒绝——包括在 `await` 之后抛出的错误——
+  都会回滚整个事务。当 ROLLBACK 清理成功时，`fn` 自己的错误会**原样**重新抛出（绝不会被吞掉或重写为 `DataError`）；
+  如果 ROLLBACK 清理本身失败，事务会以其规范化的 `DataError` 拒绝，并把 driver 错误保留为 `cause`。`tx` 会在事务
+  settle 的瞬间变为过期状态——对一个此后仍被保留的 `tx` 引用继续调用 `query()`、`run()` 或 `transaction()` 会抛出
+  `DataError('invalid_data')`。嵌套——在 `fn` 内通过 `tx` 或回到 `data.native` 发起第二次 `transaction()`——会以与嵌套
+  模型写入相同的方式被拒绝（`DataError('invalid_data')`，"nested SQLite transactions are not supported"）；SQLite 对每个
+  连接只有一个 writer，因此第二个事务必须等第一个提交后才能打开。
+
+### 内部 SQLite 事务共享
+
+`data.native` 的 SQLite 实现与内部模型写入路径共享完全相同的每会话事务协调器——特意不设置第二个协调器。一个
+`native.query()`/`run()`/`transaction()` 调用会排在该连接上当前已打开的任意事务（native 或模型写入）之后，而不是与它
+竞争；SQLite 对每个连接仅有一个 writer，所以这让 native SQL 和模型写入能够安全地交错执行。
+
+### 受管理 native SQL 的错误语义
+
+`native.query/run/transaction` 会通过与模型写入相同的映射规范化 SQLite driver 失败，并且无论三个方法中的哪一个
+（或事务内的 `tx`）接触 driver，均在相同的时点这样做——相同的错误 SQL 无论从哪个入口运行，都会生成相同的
+`DataError` code：
+
+- 被另一个连接持有的锁（`SQLITE_BUSY`/`SQLITE_LOCKED`）映射为 `DataError('busy')`。
+- 唯一/主键约束冲突映射为 `DataError('unique_violation')`。
+- driver 拒绝的其他任何内容——包括 SQLite 报告为没有 `code` 的普通语法错误——映射为带有原始错误作为 `cause` 的
+  `DataError('invalid_data')`。
+- 非 driver 错误（同步校验 `TypeError`、过期句柄 `DataError`，或 `transaction()` 内 `fn` 自己抛出的错误）绝不会被
+  此映射触及；当 ROLLBACK 清理成功时，它会完全按抛出的形式到达调用方。如果 ROLLBACK 清理失败，其规范化的
+  `DataError` 优先，并将 driver 错误保留为 `cause`。
+
+尚未实现：
+
+- PostgreSQL 和 MongoDB 会话。它们的 config 形状会校验，但 `open()` 抛出 `DataError('unsupported')`。
+- 可观测性：`native` 调用尚不会发出仅元数据的 observation event（见 `internal/ports.ts` 的 `Observer` 占位符）——
+  这是延后的、更广泛的 Bakery 生命周期和可观测性工作，不是本增量所接入的内容。
+- 由宿主驱动且可 await 的关闭回调（例如 `open({ closeWith })` 向 Bakery 实例注册 `Data#close`，以便正在关闭的 Bakery
+  可以在退出前 await 它）。这需要 Bakery 端的生命周期 API——一个可 await 的关闭回调注册表——而该 API 尚不存在；
+  Bakery 自身更广泛的生命周期和可观测性 API 将在后续工作中处理。在该 API 落地前，`Data` 仅支持手动
+  `await data.close()`。
 
 ## 使用方法
 
 ```ts
-import Data from '#modules/data-next';
+import Data, { DataError } from '#modules/data-next';
 
 const data = new Data({ name: 'demo', dialect: 'sqlite', file: ':memory:' });
 const posts = data.model('post', { fields: { title: 'string', published: 'boolean' } });
 
 await data.open();
+
 const created = await posts.create({ title: 'Hello', published: false });
 await posts.findById(created.id);
 await posts.findOne({ where: { title: 'Hello' } });
 await posts.findMany({ where: { published: false }, orderBy: { createdAt: 'desc' }, limit: 20 });
 await posts.updateById(created.id, { published: true }, { revision: created.revision });
 await posts.deleteById(created.id);
-await data.close();
+
+await data.close(); // 幂等
 ```
 
-`data.model(name, definition)` 同步、零 I/O，可在 `open()` 前后声明，返回一个公开 `Model` 句柄。
-重复声明同步抛出 `TypeError`；句柄在首次命令时才绑定并 prepare，所以 open 前命令会以
-`DataError('not_connected')` 拒绝。六个命令 `create`、`findById`、`findOne`、`findMany`、
-`updateById` 和 `deleteById` 都是 async。
-
-每个新行都有框架管理的 `id`、`revision`（初始为 `1`）、`createdAt` 和 `updatedAt`。时间戳是 epoch
-毫秒；Bun 可用时 id 使用 UUIDv7，否则使用字典序按时间排列的时间戳加随机 UUID。应用不能提供或
-patch 系统字段。字段只支持 string、finite number、boolean、JSON、string array 和可空的 `null`；未知
-字段、继承/非 plain 输入、`undefined`、function、symbol、BigInt、非有限数和循环 JSON 会以
-`invalid_data` 拒绝。索引只支持有序字段列表与 `unique`；后端专有索引选项请使用 native API。
-
-`updateById()` 对缺失行以 `not_found` 拒绝，期望 revision 不匹配时以 `conflict` 拒绝；`deleteById()`
-对缺失行返回 `false`。
-
-## Request context
+`create`、`findById`、`findOne`、`findMany`、`updateById` 和 `deleteById` 都是 async。每一行新建记录都有框架拥有的
+`id`、`revision`（初始为 `1`）、`createdAt` 和 `updatedAt`。时间戳是 epoch 毫秒。Bun 提供时，`id` 使用 UUIDv7，
+否则使用字典序按时间排列的时间戳加随机 UUID 后备方案。应用不得提供或 patch 系统字段。声明值严格限制为：字符串、
+有限数、布尔值、JSON 值、字符串数组和可空的 `null`；未知字段、继承/非 plain 输入、`undefined`、函数、symbol、
+BigInt、非有限数和循环 JSON 值均以 `invalid_data` 拒绝。
 
 ```ts
 bakery.add(data.context());
@@ -44,24 +114,27 @@ bakery.add(async (context) => {
 });
 ```
 
-`data.context({ as? })` 返回一个 Step。默认 key 是 `data.name`，`as` 可覆盖它。视图直接使用声明的
-model 名（`context.demo.post`），被冻结，并且只暴露六个 Model 命令；`native` 和 `raw` 永远不会注入。
-框架自有 key、不安全 key 或已有 key 都会报错。
+context 视图直接使用声明的模型名称（`context.demo.post`），已冻结，并且只暴露六个 Model 命令。它绝不包含
+`native` 或 `raw`；重复或框架拥有的 key 均为错误。
 
-## Native 与生命周期
-
-`data.native` 和 `data.raw` 只在 open 后可用；其它生命周期状态会抛出 `not_connected`。SQLite 的
-`native.query()`、`native.run()` 和 `native.transaction()` 与 model 写入共享同一事务协调器；`raw` 是最终的
-只读 driver escape hatch，调用方不得关闭它。`close()` 幂等且终结一个 Data 实例。
-
-## 尚未实现
-
-- PostgreSQL 与 MongoDB 适配器。
-- 可观察性事件。
-- migration、scope/namespace 和宿主驱动的关闭回调。
-
-运行完整端到端示例：
+这遵循与 `demos/18.data-next/index.js` 相同的演练；直接运行它：
 
 ```bash
 bun demos/18.data-next/index.js
 ```
+
+### 错误语义
+
+- 在 `open()` 前、`close()` 后，或 `open()`/`close()` 调用进行中调用 `data.native`/`data.raw` 会抛出 code 为
+  `'not_connected'` 的 `DataError`。
+- 从任意非刚构造的状态第二次调用 `open()` 会抛出普通 `Error`，而不是 `DataError`——这是调用方驱动生命周期时的
+  顺序错误，不是因缺少连接而失败的操作。
+- `close()` 不会因被调用多次而抛错；即使从未调用 `open()`，也可在 `finally` 块等场景中防御性地安全调用。
+- 从 `data.model()` 本身声明重复模型名称会同步抛出 `TypeError`。
+- 无效 Model 数据会以 `DataError('invalid_data')` 拒绝。`updateById()` 对缺失记录以 `not_found` 拒绝，对未成功的
+  预期 revision 以 `conflict` 拒绝；`deleteById()` 对不存在的记录则返回 `false`。
+
+### 内部 SQLite where 语义
+
+内部 SQLite store 将 `{ in: [] }` 视为匹配零行的谓词。未知字段名（包括 `toString` 等继承名称）是无效数据，
+而不是空查询。
