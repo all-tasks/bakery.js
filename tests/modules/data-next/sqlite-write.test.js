@@ -7,7 +7,15 @@ import { sqliteError } from '../../../modules/data-next/adapters/sqlite/errors.j
 import { openSqliteSession } from '../../../modules/data-next/adapters/sqlite/open.js';
 import { SqliteTransactionOwner } from '../../../modules/data-next/adapters/sqlite/transaction.js';
 import { DataError } from '../../../modules/data-next/errors.js';
+import { resolveQuery } from '../../../modules/data-next/internal/query.js';
 import { createGate, GATE, postDefinition, postRow } from './sqlite-write-race.fixture.js';
+
+/** `ModelStore.find()` only accepts an already-resolved query (see internal/ports.ts) - resolution
+ *  happens once, in `Model`, above every adapter. These tests exercise the store directly, so they
+ *  build the resolved AST themselves instead of relying on a raw shape the store would reject. */
+function findByWhere(store, where) {
+  return store.find(resolveQuery(postDefinition(), { where }));
+}
 
 const RACE_WORKER = new URL('./sqlite-write-race.worker.js', import.meta.url);
 const RACE_TIMEOUT = 20_000;
@@ -79,7 +87,7 @@ describe('sqlite ModelStore write slice', () => {
     const store = session.bindModel(postDefinition());
     await store.prepare();
     expect(await store.insert(postRow('one'))).toEqual(postRow('one'));
-    expect(await store.find({ where: { id: 'one' } })).toEqual([postRow('one')]);
+    expect(await findByWhere(store, { id: 'one' })).toEqual([postRow('one')]);
     await session.close();
   });
 
@@ -98,7 +106,7 @@ describe('sqlite ModelStore write slice', () => {
       expect(outcome).toMatchObject({ kind: 'updated', row: { revision, updatedAt: revision } });
       expect(Number.isSafeInteger(outcome.row.revision)).toBe(true);
     }
-    expect(await store.find({ where: { id: 'one' } })).toEqual([outcome.row]);
+    expect(await findByWhere(store, { id: 'one' })).toEqual([outcome.row]);
     await session.close();
   });
 
@@ -147,7 +155,7 @@ describe('sqlite ModelStore write slice', () => {
       code: 'unique_violation',
       cause: expect.any(Error),
     });
-    expect(await store.count({})).toBe(1);
+    expect(await store.count([])).toBe(1);
     await session.close();
   });
 
@@ -197,7 +205,7 @@ describe('sqlite ModelStore write slice', () => {
     expect(sqliteError(syntax)).toMatchObject({ code: 'invalid_data', cause: syntax });
     expect(sqliteError(notNull)).toMatchObject({ code: 'invalid_data', cause: notNull });
     expect(sqliteError(unique)).toMatchObject({ code: 'unique_violation', cause: unique });
-    expect(await store.count({})).toBe(1);
+    expect(await store.count([])).toBe(1);
     await session.close();
   });
 
@@ -214,7 +222,7 @@ describe('sqlite ModelStore write slice', () => {
         throw failure;
       }),
     ).rejects.toBe(failure);
-    expect(await store.count({})).toBe(0);
+    expect(await store.count([])).toBe(0);
 
     await expect(
       owner.run(async (transaction) => {
@@ -222,7 +230,7 @@ describe('sqlite ModelStore write slice', () => {
         await Promise.resolve();
       }),
     ).resolves.toBeUndefined();
-    expect(await store.count({})).toBe(1);
+    expect(await store.count([])).toBe(1);
     await expect(owner.run(() => owner.run(() => undefined))).rejects.toThrow(
       /nested SQLite transactions/,
     );
@@ -242,13 +250,13 @@ describe('sqlite ModelStore write slice', () => {
     await session.transactionOwner().run(async (transaction) => {
       transaction.run(INSERT_POST, ['committed', 1, 1, 1, 'Committed', 1, '[]']);
       await Promise.resolve();
-      visibleDuringCallback = await observerStore.count({});
+      visibleDuringCallback = await observerStore.count([]);
       await Promise.resolve();
-      expect(await observerStore.count({})).toBe(0);
+      expect(await observerStore.count([])).toBe(0);
     });
 
     expect(visibleDuringCallback).toBe(0);
-    expect(await observerStore.count({})).toBe(1);
+    expect(await observerStore.count([])).toBe(1);
     await session.close();
     await observer.close();
   });
@@ -263,11 +271,11 @@ describe('sqlite ModelStore write slice', () => {
       handle = transaction;
       transaction.run(INSERT_POST, ['committed', 1, 1, 1, 'Committed', 1, '[]']);
       await Promise.resolve();
-      expect(await store.count({})).toBe(1);
+      expect(await store.count([])).toBe(1);
       return transaction.query('SELECT 1 AS value');
     });
 
-    expect(await store.count({})).toBe(1);
+    expect(await store.count([])).toBe(1);
     expect(() => statement.get()).toThrow(/no longer active/);
     expect(() => statement.all()).toThrow(/no longer active/);
     expect(() => statement.run()).toThrow(/no longer active/);
@@ -398,9 +406,9 @@ describe('sqlite ModelStore write slice', () => {
     await expect(owner.run(() => store.insert(postRow('inside')))).rejects.toThrow(
       /nested SQLite transactions/,
     );
-    expect(await store.count({})).toBe(0);
+    expect(await store.count([])).toBe(0);
     await expect(store.insert(postRow('outside'))).resolves.toEqual(postRow('outside'));
-    expect(await store.count({})).toBe(1);
+    expect(await store.count([])).toBe(1);
     await session.close();
   });
 
@@ -413,7 +421,7 @@ describe('sqlite ModelStore write slice', () => {
     const rows = await Promise.all(ids.map((id) => store.insert(postRow(id, id))));
 
     expect(rows.map((row) => row.id).sort()).toEqual([...ids].sort());
-    expect(await store.count({})).toBe(ids.length);
+    expect(await store.count([])).toBe(ids.length);
     await session.close();
   });
 
@@ -599,7 +607,7 @@ describe('sqlite ModelStore write-key validation', () => {
       code: 'invalid_data',
       message: expect.stringContaining('unknown field "bogus"'),
     });
-    expect(await store.find({ where: { id: 'one' } })).toEqual([postRow('one')]);
+    expect(await findByWhere(store, { id: 'one' })).toEqual([postRow('one')]);
     await session.close();
   });
 
@@ -625,7 +633,7 @@ describe('sqlite ModelStore write-key validation', () => {
     }
     // Neither the primary key nor any other system field moved: none of the rejected attempts
     // partially applied.
-    expect(await store.find({ where: { id: 'one' } })).toEqual([postRow('one')]);
+    expect(await findByWhere(store, { id: 'one' })).toEqual([postRow('one')]);
     await session.close();
   });
 
@@ -651,7 +659,7 @@ describe('sqlite ModelStore write-key validation', () => {
       message: expect.stringContaining('unknown field "__proto__"'),
     });
 
-    expect(await store.find({ where: { id: 'one' } })).toEqual([postRow('one')]);
+    expect(await findByWhere(store, { id: 'one' })).toEqual([postRow('one')]);
     await session.close();
   });
 });

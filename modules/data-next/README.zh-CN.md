@@ -105,7 +105,13 @@ await data.close(); // 幂等
 `id`、`revision`（初始为 `1`）、`createdAt` 和 `updatedAt`。时间戳是 epoch 毫秒。Bun 提供时，`id` 使用 UUIDv7，
 否则使用字典序按时间排列的时间戳加随机 UUID 后备方案。应用不得提供或 patch 系统字段。声明值严格限制为：字符串、
 有限数、布尔值、JSON 值、字符串数组和可空的 `null`；未知字段、继承/非 plain 输入、`undefined`、函数、symbol、
-BigInt、非有限数和循环 JSON 值均以 `invalid_data` 拒绝。
+BigInt、非有限数和循环 JSON 值均以 `invalid_data` 拒绝。JSON 或字符串数组字段不得包含稀疏空洞（例如
+`new Array(1)`，或只设置下标 `2`）——每个下标都必须是自有属性，否则该字段以 `invalid_data` 拒绝。
+
+**可空表示"可以显式为 `null`"，而不是"可选"。** `'string?'` 只是放宽了取值范围，并不允许省略该字段。
+`create()` 对遗漏的可空字段会像遗漏非空字段一样拒绝，报 `invalid_data: missing required field "..."`——
+要存储"缺省值"请显式写 `field: null`。这是刻意设计：每个后端（SQLite，以及本契约面向的 Postgres/Mongo
+适配器）都存储同一种完整行结构，避免可空字段在一个后端是"存在且为 null"，在另一个后端却干脆"不存在"的分叉。
 
 ```ts
 bakery.add(data.context());

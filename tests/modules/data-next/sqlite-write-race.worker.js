@@ -6,6 +6,7 @@
 import { parentPort, workerData } from 'node:worker_threads';
 
 import { openSqliteSession } from '../../../modules/data-next/adapters/sqlite/open.js';
+import { resolveQuery } from '../../../modules/data-next/internal/query.js';
 import { GATE, postDefinition, spinUntil } from './sqlite-write-race.fixture.js';
 
 const { file, gate, role, scenario } = workerData;
@@ -43,7 +44,7 @@ function writeRace(store) {
 /** Writes the revision read before the peer deletes the row - the stale read the review asked to
  *  stage explicitly instead of sequencing both statements on one connection. */
 async function deleteRace(store) {
-  const [observed] = await store.find({ where: { id: 'one' } });
+  const [observed] = await store.find(resolveQuery(postDefinition(), { where: { id: 'one' } }));
   if (!observed) throw new Error('the seeded row is missing before the delete race');
   Atomics.store(gate, GATE.readDone, 1);
   spinUntil(gate, GATE.deleteDone, 1);

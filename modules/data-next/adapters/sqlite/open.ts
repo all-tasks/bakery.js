@@ -13,7 +13,6 @@ import type {
   ModelStore,
   NormalizedModelDefinition,
 } from '../../internal/ports.js';
-import { resolveQuery, resolveWhere } from '../../internal/query.js';
 import type { SqliteConfig } from '../../types.js';
 import { buildSqliteNative } from './native.js';
 import { buildReadPort } from './read.js';
@@ -30,6 +29,11 @@ type SqliteSession = Extract<BackendSession, { readonly kind: 'sqlite' }> & {
   transactionOwner(): SqliteTransactionOwner;
 };
 
+// Deliberately a pure pass-through: `find`/`count`/`exists` accept only an already-resolved
+// `ResolvedQuery`/`WhereClause` (see internal/ports.ts's `ModelStore`). Query resolution against
+// public, unknown-shaped input happens exactly once, in `Model` (see ../../Model.ts) - this store
+// must never parse a raw query itself, or a future PostgreSQL/Mongo adapter would each have to
+// reimplement the same public-facing parsing rules.
 function buildStore(
   database: SqliteDatabase,
   definition: NormalizedModelDefinition,
@@ -39,15 +43,9 @@ function buildStore(
   const write = buildWritePort(definition, transactions);
   return Object.freeze({
     prepare: () => ensure(database, definition, transactions),
-    async find(query: unknown) {
-      return read.find(resolveQuery(definition, query));
-    },
-    async count(where: unknown) {
-      return read.count(resolveWhere(definition, where));
-    },
-    async exists(where: unknown) {
-      return read.exists(resolveWhere(definition, where));
-    },
+    find: read.find,
+    count: read.count,
+    exists: read.exists,
     insert: write.insert,
     updateById: write.updateById,
     removeById: write.removeById,

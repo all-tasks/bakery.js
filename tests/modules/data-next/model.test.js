@@ -21,6 +21,19 @@ const openData = async () => {
   return { data, users };
 };
 
+/** Asserts `users.create(input)` rejects with a specific `code`/`message`/`cause` shape - never
+ *  just "any `DataError`" - and that the row table is unchanged afterward, proving the rejected
+ *  write never partially landed. */
+async function expectCreateRejected(users, input, messagePattern) {
+  const before = await users.findMany({});
+  await expect(users.create(input)).rejects.toMatchObject({
+    code: 'invalid_data',
+    message: expect.stringMatching(messagePattern),
+    cause: expect.any(TypeError),
+  });
+  expect(await users.findMany({})).toEqual(before);
+}
+
 describe('data-next Model', () => {
   let data;
 
@@ -58,6 +71,41 @@ describe('data-next Model', () => {
     await lifecycle.close();
   });
 
+  test('resolves queries exactly once, in Model, above an adapter-neutral fake store', async () => {
+    const lifecycle = new DataLifecycle();
+    const received = {};
+    await lifecycle.open(async () => ({
+      bindModel: () => ({
+        prepare: async () => ({ ok: true, warnings: [] }),
+        find: async (query) => {
+          received.find = query;
+          return [];
+        },
+      }),
+      close: async () => {},
+      kind: 'sqlite',
+      native: {},
+      raw: null,
+    }));
+    const model = new Model(declareModel('probe', { fields: { name: 'string' } }), lifecycle);
+
+    // A resolved query is an already-parsed AST - `where` is an array of `{ field, op, value }`
+    // conditions, not the raw `{ name: 'ada' }` an application wrote. This fake store has no
+    // adapter code at all (no SQLite, no query.ts import of its own): if it ever received the raw
+    // shape instead, resolution would have leaked into (or been left to) some other layer, which
+    // is exactly what BLOCKER-1 forbids - every backend must receive the same already-resolved AST.
+    await model.findMany({ where: { name: 'ada' } });
+    expect(received.find).toEqual({ where: [{ field: 'name', op: 'eq', value: 'ada' }] });
+
+    await model.findById('ada');
+    expect(received.find).toEqual({ where: [{ field: 'id', op: 'eq', value: 'ada' }] });
+
+    await model.findOne({ where: { name: 'ada' } });
+    expect(received.find).toEqual({ where: [{ field: 'name', op: 'eq', value: 'ada' }] });
+
+    await lifecycle.close();
+  });
+
   test('creates, reads, updates, and deletes complete rows', async () => {
     ({ data } = await openData());
     const users = data.model('duplicate', { fields: { label: 'string' } });
@@ -80,7 +128,10 @@ describe('data-next Model', () => {
     data = opened.data;
     const { users } = opened;
     const invalid = async (input) => {
-      await expect(users.create(input)).rejects.toMatchObject({ code: 'invalid_data' });
+      await expect(users.create(input)).rejects.toMatchObject({
+        code: 'invalid_data',
+        cause: expect.any(TypeError),
+      });
     };
     await invalid({ name: 'n', active: true, tags: [], id: 'forged' });
     await invalid({ name: 'n', active: true, tags: [], extra: true });
@@ -97,6 +148,98 @@ describe('data-next Model', () => {
     const cycle = {};
     cycle.self = cycle;
     await invalid({ name: 'n', active: true, tags: [], meta: cycle });
+  });
+
+  describe('rejects malformed model input with a precise code, message, cause, and no partial write', () => {
+    test.each([
+      ['id', 'forged'],
+      ['revision', 99],
+      ['createdAt', 1],
+      ['updatedAt', 1],
+    ])('rejects a forged system field "%s"', async (name, value) => {
+      const opened = await openData();
+      data = opened.data;
+      await expectCreateRejected(
+        opened.users,
+        { name: 'n', active: true, tags: [], [name]: value },
+        new RegExp(`system field "${name}"`),
+      );
+    });
+
+    test.each(['toString', '__proto__', 'constructor'])(
+      'rejects an own field literally named "%s"',
+      async (name) => {
+        const opened = await openData();
+        data = opened.data;
+        const input = Object.fromEntries([
+          ['name', 'n'],
+          ['active', true],
+          ['tags', []],
+          [name, 'x'],
+        ]);
+        expect(Object.hasOwn(input, name)).toBe(true);
+        await expectCreateRejected(opened.users, input, new RegExp(`unknown field "${name}"`));
+      },
+    );
+
+    test.each(['meta', 'score'])('rejects omitting the nullable field "%s"', async (name) => {
+      const opened = await openData();
+      data = opened.data;
+      const input = { name: 'n', active: true, tags: [], meta: null, score: null };
+      delete input[name];
+      await expectCreateRejected(
+        opened.users,
+        input,
+        new RegExp(`missing required field "${name}"`),
+      );
+    });
+
+    test('rejects a top-level sparse array hole in a JSON field', async () => {
+      const opened = await openData();
+      data = opened.data;
+      await expectCreateRejected(
+        opened.users,
+        { name: 'n', active: true, tags: [], meta: new Array(1) },
+        /sparse array hole/,
+      );
+    });
+
+    test('rejects a sparse array hole nested inside a JSON object', async () => {
+      const opened = await openData();
+      data = opened.data;
+      const nested = { items: new Array(2) };
+      nested.items[1] = 'present';
+      await expectCreateRejected(
+        opened.users,
+        { name: 'n', active: true, tags: [], meta: nested },
+        /sparse array hole/,
+      );
+    });
+
+    test('rejects a sparse array hole in a declared string-array field', async () => {
+      const opened = await openData();
+      data = opened.data;
+      const sparseTags = new Array(2);
+      sparseTags[1] = 'present';
+      await expectCreateRejected(
+        opened.users,
+        { name: 'n', active: true, tags: sparseTags },
+        /sparse array hole/,
+      );
+    });
+  });
+
+  test('explicit null succeeds where omission fails for nullable fields', async () => {
+    const opened = await openData();
+    data = opened.data;
+    const created = await opened.users.create({
+      name: 'n',
+      active: true,
+      tags: [],
+      meta: null,
+      score: null,
+    });
+    expect(created).toMatchObject({ meta: null, score: null });
   });
 
   test('uses query parsing for where, sorting, and pagination', async () => {
@@ -154,5 +297,35 @@ describe('data-next Model', () => {
       ),
     );
     expect(new Set(rows.map((row) => row.id)).size).toBe(20);
+  });
+
+  test('rejects malformed command arguments synchronously with TypeError, before any I/O', () => {
+    const model = new Model(
+      declareModel('probe', { fields: { name: 'string' } }),
+      new DataLifecycle(),
+    );
+    expect(() => model.create(null)).toThrow(TypeError);
+    expect(() => model.findById(1)).toThrow(TypeError);
+    expect(() => model.findOne({ where: {}, limit: 1 })).toThrow(TypeError);
+    expect(() => model.findMany('nope')).toThrow(TypeError);
+    expect(() => model.updateById(1, { name: 'x' })).toThrow(TypeError);
+    expect(() => model.deleteById(1)).toThrow(TypeError);
+  });
+
+  test('rejects malformed update options (shape and revision) synchronously with TypeError', () => {
+    const model = new Model(
+      declareModel('probe', { fields: { name: 'string' } }),
+      new DataLifecycle(),
+    );
+    expect(() => model.updateById('id', { name: 'x' }, { revision: 1.5 })).toThrow(TypeError);
+    expect(() => model.updateById('id', { name: 'x' }, { revision: -1 })).toThrow(TypeError);
+    expect(() => model.updateById('id', { name: 'x' }, { bogus: 1 })).toThrow(TypeError);
+    expect(() => model.updateById('id', { name: 'x' }, 'nope')).toThrow(TypeError);
+  });
+
+  test('the public barrel does not export a constructible Model', async () => {
+    const barrel = await import('../../../modules/data-next/index.js');
+    expect(barrel.Model).toBeUndefined();
+    expect(Object.keys(barrel).sort()).not.toContain('Model');
   });
 });

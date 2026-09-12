@@ -21,6 +21,16 @@ await data.open();
 
 console.info('--- create and query through the public Model ---');
 const created = await auditLog.create({ action: 'login', actor: 'ada', tags: ['security'] });
+assert(typeof created.id === 'string' && created.id.length > 0, 'expected a generated string id');
+assert(created.revision === 1, 'expected a freshly created row at revision 1');
+assert(
+  Number.isSafeInteger(created.createdAt) && created.updatedAt === created.createdAt,
+  'expected createdAt/updatedAt to be equal integer timestamps on creation',
+);
+assert(
+  ['id', 'revision', 'createdAt', 'updatedAt'].every((name) => Object.hasOwn(created, name)),
+  'expected every framework-owned system field to be present on the created row',
+);
 console.info(`created ${created.id} at revision ${created.revision}`);
 const many = await auditLog.findMany({ where: { actor: 'ada' }, orderBy: { createdAt: 'asc' } });
 const one = await auditLog.findOne({ where: { action: 'login' } });
@@ -35,6 +45,12 @@ const updated = await auditLog.updateById(
   created.id,
   { action: 'logout' },
   { revision: created.revision },
+);
+assert(updated.id === created.id, 'expected updateById to keep the same primary key');
+assert(updated.revision === 2, 'expected the first update to advance revision to exactly 2');
+assert(
+  updated.createdAt === created.createdAt && updated.updatedAt >= created.updatedAt,
+  'expected createdAt to stay fixed while updatedAt never moves backward',
 );
 console.info(`updated to revision ${updated.revision}`);
 try {

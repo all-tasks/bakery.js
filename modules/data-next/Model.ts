@@ -5,7 +5,9 @@ import type {
   ModelStore,
   NormalizedModelDefinition,
   PortableRow,
+  ResolvedQuery,
 } from './internal/ports.js';
+import { resolveQuery } from './internal/query.js';
 import { normalizeUserValues } from './internal/values.js';
 
 interface ModelDependencies {
@@ -29,33 +31,46 @@ const DEFAULT_DEPENDENCIES: ModelDependencies = Object.freeze({
   now: Date.now,
 });
 
-function invalid(message: string, cause: unknown): never {
-  throw new DataError('invalid_data', message, { cause });
-}
-
+// Command-envelope checks: the shape of the command itself (which row, how to write it), decided
+// without ever consulting a model's field definitions. These throw synchronously, before any
+// Promise is created, matching the repository convention that a caller's own argument mistake is a
+// `TypeError`. Anything that instead depends on the model's declared fields (unknown/mistyped
+// field values, query field names, ...) stays a `DataError('invalid_data')` raised from inside the
+// async I/O path below - see `internal/values.ts` and `internal/query.ts`.
 function assertId(id: unknown): asserts id is string {
-  if (typeof id !== 'string' || !id) invalid('id must be a non-empty string', id);
+  if (typeof id !== 'string' || !id) throw new TypeError('id must be a non-empty string');
 }
 
-function expectedRevision(options: unknown): number | undefined {
-  if (options === undefined) return undefined;
-  if (!isRecord(options)) {
-    invalid('update options must be an object', options);
+function assertPlainInput(value: unknown, label: string): asserts value is Record<string, unknown> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    throw new TypeError(`${label} must be an object`);
   }
+}
+
+interface FindOneQuery {
+  readonly where?: unknown;
+}
+
+function assertFindOneQuery(query: unknown): asserts query is FindOneQuery {
+  assertPlainInput(query, 'findOne query');
+  for (const key of Object.keys(query)) {
+    if (key !== 'where') throw new TypeError(`findOne does not support query option "${key}"`);
+  }
+}
+
+function parseUpdateOptions(options: unknown): number | undefined {
+  if (options === undefined) return undefined;
+  assertPlainInput(options, 'update options');
   if (!Object.hasOwn(options, 'revision')) {
-    for (const key of Object.keys(options)) invalid(`unknown update option "${key}"`, options);
+    for (const key of Object.keys(options)) throw new TypeError(`unknown update option "${key}"`);
     return undefined;
   }
-  if (Object.keys(options).length !== 1) invalid('unknown update option', options);
+  if (Object.keys(options).length !== 1) throw new TypeError('unknown update option');
   const revision = options.revision;
   if (typeof revision !== 'number' || !Number.isSafeInteger(revision) || revision < 0) {
-    invalid('revision must be a non-negative safe integer', revision);
+    throw new TypeError('revision must be a non-negative safe integer');
   }
   return revision;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 class Model {
@@ -75,7 +90,39 @@ class Model {
     this.#dependencies = dependencies;
   }
 
-  async create(input: unknown): Promise<PortableRow> {
+  create(input: unknown): Promise<PortableRow> {
+    assertPlainInput(input, 'create input');
+    return this.#create(input);
+  }
+
+  findById(id: unknown): Promise<PortableRow | null> {
+    assertId(id);
+    return this.#findFirst(id);
+  }
+
+  findOne(query: unknown): Promise<PortableRow | null> {
+    assertFindOneQuery(query);
+    return this.#findOne(query);
+  }
+
+  findMany(query: unknown = {}): Promise<readonly PortableRow[]> {
+    assertPlainInput(query, 'findMany query');
+    return this.#findMany(query);
+  }
+
+  updateById(id: unknown, patch: unknown, options?: unknown): Promise<PortableRow> {
+    assertId(id);
+    assertPlainInput(patch, 'update patch');
+    const expectedRevision = parseUpdateOptions(options);
+    return this.#updateById(id, patch, expectedRevision);
+  }
+
+  deleteById(id: unknown): Promise<boolean> {
+    assertId(id);
+    return this.#deleteById(id);
+  }
+
+  async #create(input: Record<string, unknown>): Promise<PortableRow> {
     const values = normalizeUserValues(this.#definition, input, true);
     const now = this.#dependencies.now();
     const row = Object.freeze({
@@ -88,29 +135,36 @@ class Model {
     return this.#withStore((store) => store.insert(row));
   }
 
-  async findById(id: unknown): Promise<PortableRow | null> {
-    assertId(id);
-    const rows = await this.#withStore((store) => store.find({ where: { id } }));
-    return rows[0] ?? null;
+  async #findFirst(id: string): Promise<PortableRow | null> {
+    const query = resolveQuery(this.#definition, { where: { id } });
+    return this.#firstOf(query);
   }
 
-  async findOne(query: unknown): Promise<PortableRow | null> {
+  async #findOne(query: FindOneQuery): Promise<PortableRow | null> {
+    return this.#firstOf(resolveQuery(this.#definition, query));
+  }
+
+  async #firstOf(query: ResolvedQuery): Promise<PortableRow | null> {
     const rows = await this.#withStore((store) => store.find(query));
     return rows[0] ?? null;
   }
 
-  async findMany(query: unknown = {}): Promise<readonly PortableRow[]> {
-    return this.#withStore((store) => store.find(query));
+  async #findMany(query: Record<string, unknown>): Promise<readonly PortableRow[]> {
+    const resolved = resolveQuery(this.#definition, query);
+    return this.#withStore((store) => store.find(resolved));
   }
 
-  async updateById(id: unknown, patch: unknown, options?: UpdateOptions): Promise<PortableRow> {
-    assertId(id);
+  async #updateById(
+    id: string,
+    patch: Record<string, unknown>,
+    expectedRevision: number | undefined,
+  ): Promise<PortableRow> {
     const changes = normalizeUserValues(this.#definition, patch, false);
     const outcome = await this.#withStore((store) =>
       store.updateById({
         id,
         changes,
-        expectedRevision: expectedRevision(options),
+        expectedRevision,
         updatedAt: this.#dependencies.now(),
       }),
     );
@@ -118,8 +172,7 @@ class Model {
     throw new DataError(outcome.kind, `model "${this.#definition.name}" row was ${outcome.kind}`);
   }
 
-  async deleteById(id: unknown): Promise<boolean> {
-    assertId(id);
+  async #deleteById(id: string): Promise<boolean> {
     return this.#withStore((store) => store.removeById(id));
   }
 

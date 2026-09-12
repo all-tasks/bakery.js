@@ -45,4 +45,27 @@ describe('data-next context()', () => {
     await runSteps([step], context);
     await expect(runSteps([step], context)).rejects.toThrow(/already taken/);
   });
+
+  test('sees a model declared after context() was called but before the Step actually runs', async () => {
+    const data = new Data({ name: 'events', dialect: 'sqlite', file: ':memory:' });
+    // `context()` only returns a Step here - it does not snapshot the model map yet. `model()`'s
+    // own contract promises it is callable "before or after open()" with no ordering requirement
+    // against `context()`, so a model declared in between must still show up once the Step runs.
+    const step = data.context();
+    const lateModel = data.model('lateModel', { fields: { action: 'string' } });
+    await data.open();
+    const context = createContext(new Request('http://localhost/'));
+    await runSteps(
+      [
+        step,
+        async (current) => {
+          expect(Object.keys(current.events)).toContain('lateModel');
+          const row = await current.events.lateModel.create({ action: 'seen' });
+          expect(await lateModel.findById(row.id)).toMatchObject({ action: 'seen' });
+        },
+      ],
+      context,
+    );
+    await data.close();
+  });
 });

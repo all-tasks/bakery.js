@@ -4,7 +4,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { sqliteError } from '../../../modules/data-next/adapters/sqlite/errors.js';
 import { openSqliteSession } from '../../../modules/data-next/adapters/sqlite/open.js';
+import { DataError } from '../../../modules/data-next/errors.js';
 import { declareModel } from '../../../modules/data-next/internal/declaration.js';
+import { resolveQuery, resolveWhere } from '../../../modules/data-next/internal/query.js';
 
 const directories = [];
 
@@ -55,12 +57,14 @@ describe('sqlite ModelStore read slice', () => {
     database
       .prepare('INSERT INTO "post" VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
       .run('b', 1, 3, 4, 'Al%pha', 0, '[]', null, null);
-    const rows = await store.find({
-      where: { title: { startsWith: 'Al%' }, active: { in: [false, null] } },
-      orderBy: { title: 'desc' },
-      limit: 1,
-      offset: 0,
-    });
+    const rows = await store.find(
+      resolveQuery(definition(), {
+        where: { title: { startsWith: 'Al%' }, active: { in: [false, null] } },
+        orderBy: { title: 'desc' },
+        limit: 1,
+        offset: 0,
+      }),
+    );
     expect(rows).toEqual([
       {
         id: 'b',
@@ -74,8 +78,8 @@ describe('sqlite ModelStore read slice', () => {
         score: null,
       },
     ]);
-    expect(await store.count({ tags: { has: 'one' } })).toBe(1);
-    expect(await store.exists({ id: 'missing' })).toBe(false);
+    expect(await store.count(resolveWhere(definition(), { tags: { has: 'one' } }))).toBe(1);
+    expect(await store.exists(resolveWhere(definition(), { id: 'missing' }))).toBe(false);
     await session.close();
   });
 
@@ -90,34 +94,39 @@ describe('sqlite ModelStore read slice', () => {
     await session.close();
   });
 
-  test('rejects boolean and number query coercion without reading rows', async () => {
-    const session = await openSqliteSession({ name: 'test', dialect: 'sqlite', file: fixture() });
-    const store = session.bindModel(definition());
-    await store.prepare();
-    const invalidQueries = [{ active: 'not-a-boolean' }, { score: Number.NaN }, { score: '1' }];
-    for (const where of invalidQueries) {
-      await expect(store.find({ where })).rejects.toMatchObject({
-        code: 'invalid_data',
-        cause: expect.any(TypeError),
-      });
+  test('rejects malformed queries during resolution, before the store (or its adapter) ever sees them', () => {
+    // `ModelStore.find`/`count`/`exists` only accept an already-resolved AST (see
+    // internal/ports.ts) - resolution happens exactly once, in `Model`, above every adapter (see
+    // BLOCKER-1 in docs.local/R0911-data-next-inc6-codex-review.md). So a malformed query never
+    // reaches this store at all: it is rejected synchronously by the resolver itself.
+    const def = definition();
+    const invalidWheres = [
+      { active: 'not-a-boolean' },
+      { score: Number.NaN },
+      { score: '1' },
+      { toString: null },
+    ];
+    for (const where of invalidWheres) {
+      expect(() => resolveWhere(def, where)).toThrow(DataError);
+      try {
+        resolveWhere(def, where);
+      } catch (error) {
+        expect(error).toMatchObject({ code: 'invalid_data', cause: expect.any(TypeError) });
+      }
     }
-    await session.close();
+    expect(() => resolveQuery(def, { orderBy: { valueOf: 'asc' } })).toThrow(DataError);
   });
 
-  test('treats empty in arrays as no matches and rejects inherited field names', async () => {
+  test('treats empty in arrays as no matches', async () => {
     const session = await openSqliteSession({ name: 'test', dialect: 'sqlite', file: fixture() });
     const store = session.bindModel(definition());
     await store.prepare();
     session.raw
       .prepare('INSERT INTO "post" VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
       .run('one', 1, 1, 1, 'One', 1, '[]', null, null);
-    expect(await store.find({ where: { title: { in: [] } } })).toEqual([]);
-    for (const query of [{ where: { toString: null } }, { orderBy: { valueOf: 'asc' } }]) {
-      await expect(store.find(query)).rejects.toMatchObject({
-        code: 'invalid_data',
-        cause: expect.any(TypeError),
-      });
-    }
+    expect(await store.find(resolveQuery(definition(), { where: { title: { in: [] } } }))).toEqual(
+      [],
+    );
     await session.close();
   });
 
@@ -131,7 +140,9 @@ describe('sqlite ModelStore read slice', () => {
     session.raw
       .prepare('INSERT INTO "post" VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
       .run('wildcard', 1, 1, 1, 'axb', 1, '[]', null, null);
-    expect(await store.count({ title: { startsWith: 'a_\\' } })).toBe(1);
+    expect(await store.count(resolveWhere(definition(), { title: { startsWith: 'a_\\' } }))).toBe(
+      1,
+    );
     await session.close();
   });
 

@@ -47,10 +47,15 @@ function createContextStep(
   }
   const key = options.as ?? name;
   assertKey(key);
-  const view = Object.freeze(
-    Object.fromEntries([...models].map(([modelName, model]) => [modelName, commands(model)])),
-  );
+  // Snapshotting `models` here (at `data.context()` call time) instead of inside the returned Step
+  // would miss any `data.model(...)` declared afterward but before the Step actually runs - and
+  // `model()`'s own contract promises it is callable "before or after open()" with no ordering
+  // requirement against `context()`. Building the frozen view fresh on every request, from
+  // whatever the model map holds at that instant, keeps that promise.
   return (context) => {
+    const view = Object.freeze(
+      Object.fromEntries([...models].map(([modelName, model]) => [modelName, commands(model)])),
+    );
     context.provide(key, view).seal();
     return context.steps.next();
   };

@@ -135,6 +135,15 @@ time-ordered timestamp plus a random UUID fallback. Applications may not supply 
 fields. Declared values are strict: strings, finite numbers, booleans, JSON values, string arrays,
 and nullable `null` are accepted; unknown fields, inherited/non-plain inputs, `undefined`,
 functions, symbols, BigInts, non-finite numbers, and circular JSON values reject with `invalid_data`.
+A JSON or string-array value may not contain a sparse hole (e.g. `new Array(1)`, or setting only
+index `2`) - every index must be an own property, or the field rejects with `invalid_data`.
+
+**Nullable means "may be explicitly `null`," not "optional."** `'string?'` only widens what a
+present value may be; it never excuses omitting the field. `create()` rejects a missing nullable
+field with `invalid_data: missing required field "..."` exactly like a missing non-nullable one -
+write `field: null` to store an absent value. This is deliberate: every backend (SQLite, and the
+Postgres/Mongo adapters this contract targets) stores the same complete row shape, so a nullable
+field is never present-with-null on one backend and simply absent on another.
 
 ```ts
 bakery.add(data.context());

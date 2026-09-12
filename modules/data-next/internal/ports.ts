@@ -151,9 +151,9 @@ type BackendSession =
 interface ModelStore {
   prepare(): Promise<SchemaReport>;
   insert(row: PortableRow): Promise<PortableRow>;
-  find(query: unknown): Promise<readonly PortableRow[]>;
-  count(where: unknown): Promise<number>;
-  exists(where: unknown): Promise<boolean>;
+  find(query: ResolvedQuery): Promise<readonly PortableRow[]>;
+  count(where: WhereClause): Promise<number>;
+  exists(where: WhereClause): Promise<boolean>;
   updateById(command: UpdateCommand): Promise<UpdateOutcome>;
   removeById(id: string): Promise<boolean>;
 }
