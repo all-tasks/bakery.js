@@ -4,10 +4,9 @@ import type {
   NormalizedModelDefinition,
 } from '../../internal/ports.js';
 import type { PostgresConfig } from '../../types.js';
-import { buildPostgresNative } from './native.js';
 import { buildReadPort, type Queryable } from './read.js';
 import { ensure } from './schema.js';
-import type { Pool } from './transaction.js';
+import { buildPostgresNative, type Pool, PostgresTransactionScope } from './transaction.js';
 import { buildWritePort } from './write.js';
 
 function buildStore(pool: Queryable, definition: NormalizedModelDefinition): ModelStore {
@@ -49,11 +48,12 @@ async function openPostgresSession(
     await pool.end();
     throw error;
   }
+  const scope = new PostgresTransactionScope(pool);
   return Object.freeze({
     kind: 'postgres' as const,
     raw: pool,
-    native: buildPostgresNative(pool),
-    bindModel: (definition: NormalizedModelDefinition) => buildStore(pool, definition),
+    native: buildPostgresNative(scope),
+    bindModel: (definition: NormalizedModelDefinition) => buildStore(scope, definition),
     close: () => pool.end(),
   });
 }

@@ -82,6 +82,113 @@ test('PostgreSQL native transactions keep a client-scoped value and release it a
   await data.close();
 });
 
+test('PostgreSQL native transactions roll back model commands', async () => {
+  const data = createData();
+  const users = data.model('users', { fields: { name: 'string' } });
+  await data.open();
+  await users.findMany();
+  await expect(
+    data.native.transaction(async () => {
+      await users.create({ name: 'rollback' });
+      throw new Error('rollback model command');
+    }),
+  ).rejects.toThrow('rollback model command');
+  expect(await users.findMany({ where: { name: 'rollback' } })).toEqual([]);
+  await data.close();
+});
+
+test('PostgreSQL native transactions commit model commands', async () => {
+  const data = createData();
+  const users = data.model('users', { fields: { name: 'string' } });
+  await data.open();
+  await users.findMany();
+  await data.native.transaction(async () => {
+    await users.create({ name: 'commit' });
+  });
+  expect(await users.findMany({ where: { name: 'commit' } })).toHaveLength(1);
+  await data.close();
+});
+
+test('PostgreSQL schema verification rejects a missing declared index without repairing it', async () => {
+  const data = createData();
+  const users = data.model('users', {
+    fields: { name: 'string' },
+    indexes: [{ fields: ['name'] }],
+  });
+  await data.open();
+  await users.findMany();
+  await data.native.run('DROP INDEX "data_next_5_users_n_4_name"');
+  const schema = [...schemas][0];
+  await data.close();
+  const drifted = new Data({ name: 'drift', dialect: 'postgres', url, options: { schema } });
+  const driftedUsers = drifted.model('users', {
+    fields: { name: 'string' },
+    indexes: [{ fields: ['name'] }],
+  });
+  await drifted.open();
+  await expect(driftedUsers.findMany()).rejects.toMatchObject({ code: 'schema_drift' });
+  expect(
+    await drifted.native.query(
+      "SELECT 1 FROM pg_indexes WHERE schemaname = current_schema() AND indexname = 'data_next_5_users_n_4_name'",
+    ),
+  ).toEqual([]);
+  await drifted.close();
+});
+
+test('PostgreSQL schema verification rejects declared index uniqueness drift', async () => {
+  const data = createData();
+  const users = data.model('users', {
+    fields: { name: 'string' },
+    indexes: [{ fields: ['name'], unique: true }],
+  });
+  await data.open();
+  await users.findMany();
+  await data.native.run('DROP INDEX "data_next_5_users_u_4_name"');
+  await data.native.run('CREATE INDEX "data_next_5_users_u_4_name" ON users (name)');
+  const schema = [...schemas][0];
+  await data.close();
+  const drifted = new Data({ name: 'drift', dialect: 'postgres', url, options: { schema } });
+  const driftedUsers = drifted.model('users', {
+    fields: { name: 'string' },
+    indexes: [{ fields: ['name'], unique: true }],
+  });
+  await drifted.open();
+  await expect(driftedUsers.findMany()).rejects.toMatchObject({ code: 'schema_drift' });
+  expect(
+    await drifted.native.query(
+      "SELECT indexdef FROM pg_indexes WHERE schemaname = current_schema() AND indexname = 'data_next_5_users_u_4_name'",
+    ),
+  ).toEqual([expect.objectContaining({ indexdef: expect.not.stringContaining('UNIQUE') })]);
+  await drifted.close();
+});
+
+test('PostgreSQL schema verification rejects declared index field drift', async () => {
+  const data = createData();
+  const users = data.model('users', {
+    fields: { name: 'string', alias: 'string' },
+    indexes: [{ fields: ['name'] }],
+  });
+  await data.open();
+  await users.findMany();
+  await data.native.run('DROP INDEX "data_next_5_users_n_4_name"');
+  await data.native.run('CREATE INDEX "data_next_5_users_n_4_name" ON users (alias)');
+  const schema = [...schemas][0];
+  await data.close();
+  const drifted = new Data({ name: 'drift', dialect: 'postgres', url, options: { schema } });
+  const driftedUsers = drifted.model('users', {
+    fields: { name: 'string', alias: 'string' },
+    indexes: [{ fields: ['name'] }],
+  });
+  await drifted.open();
+  await expect(driftedUsers.findMany()).rejects.toMatchObject({ code: 'schema_drift' });
+  expect(
+    await drifted.native.query(
+      "SELECT indexdef FROM pg_indexes WHERE schemaname = current_schema() AND indexname = 'data_next_5_users_n_4_name'",
+    ),
+  ).toEqual([expect.objectContaining({ indexdef: expect.stringContaining('(alias)') })]);
+  await drifted.close();
+});
+
 test('PostgreSQL error mapper preserves SQLSTATE cause and optional-driver error explains installation', async () => {
   const data = createData();
   const users = data.model('users', {

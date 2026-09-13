@@ -19,6 +19,37 @@ function indexName(
 ): string {
   return `data_next_${definition.storage.length}_${definition.storage}_${unique ? 'u' : 'n'}_${fields.map((field) => `${field.length}_${field}`).join('_')}`;
 }
+async function indexProblems(
+  database: Queryable,
+  definition: NormalizedModelDefinition,
+): Promise<string[]> {
+  const indexes = await database.query(
+    `SELECT index_class.relname AS index_name, index_data.indisunique AS is_unique,
+      array_to_json(array_agg(attribute.attname ORDER BY key.ordinality)) AS fields
+    FROM pg_index AS index_data
+    JOIN pg_class AS table_class ON table_class.oid = index_data.indrelid
+    JOIN pg_namespace AS namespace ON namespace.oid = table_class.relnamespace
+    JOIN pg_class AS index_class ON index_class.oid = index_data.indexrelid
+    JOIN unnest(index_data.indkey) WITH ORDINALITY AS key(attnum, ordinality) ON true
+    JOIN pg_attribute AS attribute ON attribute.attrelid = table_class.oid AND attribute.attnum = key.attnum
+    WHERE namespace.nspname = current_schema() AND table_class.relname = $1
+    GROUP BY index_class.relname, index_data.indisunique`,
+    [definition.storage],
+  );
+  return definition.indexes.flatMap((index) => {
+    const name = indexName(definition, index.fields, index.unique === true);
+    const present = indexes.rows.find((item) => item.index_name === name);
+    const fields = Array.isArray(present?.fields) ? present.fields : [];
+    if (!present) return [`missing index "${name}"`];
+    if (present.is_unique !== (index.unique === true)) return [`incompatible index "${name}"`];
+    if (
+      fields.length !== index.fields.length ||
+      fields.some((field, fieldIndex) => field !== index.fields[fieldIndex])
+    )
+      return [`incompatible index "${name}"`];
+    return [];
+  });
+}
 async function ensure(
   database: Queryable,
   definition: NormalizedModelDefinition,
@@ -55,6 +86,7 @@ async function ensure(
         ? [`incompatible column "${field.name}"`]
         : [];
     });
+    problems.push(...(await indexProblems(database, definition)));
     if (problems.length)
       throw new DataError('schema_drift', `PostgreSQL schema drift: ${problems.join('; ')}`);
     return { ok: true, warnings: [] };
