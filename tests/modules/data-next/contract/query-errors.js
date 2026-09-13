@@ -2,15 +2,24 @@ import { describe, expect, test } from 'bun:test';
 
 import { declareUsers, expectDataError, userInput } from './support.js';
 
+// Every `where` case below seeds rows that must *not* match alongside the one that must, and
+// asserts the matched ids rather than a row count: a single-row fixture makes `toHaveLength(1)`
+// true for a backend that ignores `where` entirely, which is how an earlier revision of this suite
+// let exactly that degradation through five of its eight query assertions.
 function runQueryErrorsContract({ createData, name }) {
   describe(`${name} portable query and error contract`, () => {
     test('supports equality where shapes', async () => {
       const data = createData();
       const users = declareUsers(data);
       await data.open();
-      await users.create(userInput('Ada', { tags: ['blue', 'green'] }));
-      expect(await users.findMany({ where: { name: 'Ada' } })).toHaveLength(1);
-      expect((await users.findMany({ where: { name: 'Ada' } }))[0].name).toBe('Ada');
+      const ada = await users.create(userInput('Ada'));
+      await users.create(userInput('Adam'));
+      await users.create(userInput('Grace'));
+      const matched = await users.findMany({ orderBy: { name: 'asc' }, where: { name: 'Ada' } });
+      expect(matched.map((row) => row.id)).toEqual([ada.id]);
+      expect(await users.findMany({ where: { name: 'nobody' } })).toEqual([]);
+      expect(await users.findMany({ where: { active: false } })).toEqual([]);
+      await data.close();
     });
 
     test('supports in where shapes', async () => {
@@ -19,32 +28,57 @@ function runQueryErrorsContract({ createData, name }) {
       await data.open();
       await users.create(userInput('Ada'));
       await users.create(userInput('Grace'));
-      expect(await users.findMany({ where: { name: { in: ['Ada', 'Grace'] } } })).toHaveLength(2);
+      await users.create(userInput('Linus'));
+      const matched = await users.findMany({
+        orderBy: { name: 'asc' },
+        where: { name: { in: ['Ada', 'Grace'] } },
+      });
+      expect(matched.map((row) => row.name)).toEqual(['Ada', 'Grace']);
       expect(await users.findMany({ where: { name: { in: [] } } })).toEqual([]);
+      await data.close();
     });
 
     test('supports array-membership where shapes', async () => {
       const data = createData();
       const users = declareUsers(data);
       await data.open();
-      await users.create(userInput('Ada', { tags: ['blue', 'green'] }));
-      expect(await users.findMany({ where: { tags: { has: 'green' } } })).toHaveLength(1);
-      expect((await users.findMany({ where: { tags: { has: 'green' } } }))[0].name).toBe('Ada');
+      const ada = await users.create(userInput('Ada', { tags: ['blue', 'green'] }));
+      await users.create(userInput('Grace', { tags: ['red'] }));
+      await users.create(userInput('Linus', { tags: [] }));
+      const matched = await users.findMany({
+        orderBy: { name: 'asc' },
+        where: { tags: { has: 'green' } },
+      });
+      expect(matched.map((row) => row.id)).toEqual([ada.id]);
+      expect(await users.findMany({ where: { tags: { has: 'purple' } } })).toEqual([]);
+      await data.close();
     });
 
-    test('supports string-prefix where shapes', async () => {
+    test('supports string-prefix where shapes and escapes wildcards in the operand', async () => {
       const data = createData();
       const users = declareUsers(data);
       await data.open();
-      await users.create(userInput('A%literal'));
-      await users.create(userInput('A_literal'));
-      await users.create(userInput('Alan'));
-      expect((await users.findMany({ where: { name: { startsWith: 'A%' } } }))[0].name).toBe(
-        'A%literal',
-      );
-      expect((await users.findMany({ where: { name: { startsWith: 'A_' } } }))[0].name).toBe(
-        'A_literal',
-      );
+      for (const name of ['A%literal', 'A_literal', 'AXliteral', 'Alan']) {
+        await users.create(userInput(name));
+      }
+      // `AXliteral` is the decoy for an unescaped `_` and `Alan` for an unescaped `%`; ordering is
+      // requested explicitly, because insertion order is not a portable guarantee.
+      const percent = await users.findMany({
+        orderBy: { name: 'asc' },
+        where: { name: { startsWith: 'A%' } },
+      });
+      expect(percent.map((row) => row.name)).toEqual(['A%literal']);
+      const underscore = await users.findMany({
+        orderBy: { name: 'asc' },
+        where: { name: { startsWith: 'A_' } },
+      });
+      expect(underscore.map((row) => row.name)).toEqual(['A_literal']);
+      const all = await users.findMany({
+        orderBy: { name: 'asc' },
+        where: { name: { startsWith: 'A' } },
+      });
+      expect(all).toHaveLength(4);
+      await data.close();
     });
 
     test('findOne returns the matching row and null for a miss', async () => {
@@ -54,6 +88,7 @@ function runQueryErrorsContract({ createData, name }) {
       for (const name of ['Charlie', 'Ada', 'Bea']) await users.create(userInput(name));
       expect(await users.findOne({ where: { name: 'Bea' } })).toMatchObject({ name: 'Bea' });
       expect(await users.findOne({ where: { name: 'Missing' } })).toBeNull();
+      await data.close();
     });
 
     test('orders portable query results independently of pagination', async () => {
@@ -66,6 +101,12 @@ function runQueryErrorsContract({ createData, name }) {
         'Bea',
         'Charlie',
       ]);
+      expect((await users.findMany({ orderBy: { name: 'desc' } })).map((row) => row.name)).toEqual([
+        'Charlie',
+        'Bea',
+        'Ada',
+      ]);
+      await data.close();
     });
 
     test('paginates portable query results independently of ordering', async () => {
@@ -73,11 +114,11 @@ function runQueryErrorsContract({ createData, name }) {
       const users = declareUsers(data);
       await data.open();
       for (const name of ['Charlie', 'Ada', 'Bea']) await users.create(userInput(name));
-      expect(
-        (await users.findMany({ orderBy: { name: 'asc' }, limit: 1, offset: 1 }))[0],
-      ).toMatchObject({ name: 'Bea' });
+      const page = await users.findMany({ limit: 1, offset: 1, orderBy: { name: 'asc' } });
+      expect(page.map((row) => row.name)).toEqual(['Bea']);
       expect(() => users.findMany({ limit: 0 })).toThrow(TypeError);
       expect(() => users.findMany({ offset: -1 })).toThrow(TypeError);
+      await data.close();
     });
 
     test('maps uniqueness and invalid data to portable DataError codes', async () => {
@@ -88,6 +129,8 @@ function runQueryErrorsContract({ createData, name }) {
       await expectDataError(users.create(userInput('Ada')), 'unique_violation');
       await expectDataError(users.create(userInput('Wrong', { active: 'yes' })), 'invalid_data');
       expect(() => users.findMany({ where: { toString: 'Ada' } })).toThrow(TypeError);
+      expect(await users.findMany()).toHaveLength(1);
+      await data.close();
     });
   });
 }

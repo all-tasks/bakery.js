@@ -10,6 +10,16 @@ import { runQueryErrorsContract } from './query-errors.js';
  * Runs only public-API assertions that every backend must satisfy. Factories configure disposable
  * real backends; they do not expose a driver to the contract. Backend-native behavior belongs in
  * that backend's dedicated tests.
+ *
+ * `runConcurrentUpdate({ barrier, id, key, participants })` is the one factory that has to supply
+ * behavior rather than a handle: it must start `participants` genuinely independent sessions on the
+ * store named by `key`, have each one follow `./rendezvous.js`'s protocol (open, `arrive`,
+ * `awaitRelease`, then `updateById(id, { active: false }, { revision: 1 })`), and resolve with their
+ * settled outcomes as `{ status, value }` / `{ status, reason: { code } }`. It reports nothing about
+ * the run itself - the contract measures the overlap on its own barrier and with its own session,
+ * because a backend that grades its own concurrency has never once failed that grade. Anything
+ * thread- or dialect-specific (workers, connection strings) stays on the runner's side of this
+ * seam; `contract/**` is portable.
  */
 function runContractSuite({
   name,
@@ -38,7 +48,12 @@ function runContractSuite({
       await cleanup();
     });
     runLifecycleContract({ createData: trackedCreateData, createOpenFailureCase, name, trackData });
-    runDeclarationSchemaContract({ createData: trackedCreateData, createSchemaDriftCase, name });
+    runDeclarationSchemaContract({
+      createData: trackedCreateData,
+      createSchemaDriftCase,
+      name,
+      trackData,
+    });
     runCrudValuesContract({ createData: trackedCreateData, name });
     runQueryErrorsContract({ createData: trackedCreateData, name });
     runConcurrencyContextContract({
