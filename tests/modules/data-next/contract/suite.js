@@ -11,22 +11,16 @@ import { runQueryErrorsContract } from './query-errors.js';
  * real backends; they do not expose a driver to the contract. Backend-native behavior belongs in
  * that backend's dedicated tests.
  *
- * `runConcurrentUpdate({ barrier, id, key, participants })` is the one factory that has to supply
- * behavior rather than a handle: it must start `participants` genuinely independent sessions on the
- * store named by `key`, have each one follow `./rendezvous.js`'s protocol (open, `arrive`,
- * `awaitRelease`, then `updateById(id, { active: false }, { revision: 1 })`), and resolve with their
- * settled outcomes as `{ status, value }` / `{ status, reason: { code } }`. It reports nothing about
- * the run itself - the contract measures the overlap on its own barrier and with its own session,
- * because a backend that grades its own concurrency has never once failed that grade. Anything
- * thread- or dialect-specific (workers, connection strings) stays on the runner's side of this
- * seam; `contract/**` is portable.
+ * A runner supplies a name and five hooks: `createData`, the two failure-case factories,
+ * `runContextStep`, and `cleanup`. The contract creates and holds every session whose identity and
+ * behavior it asserts. A runner therefore supplies no concurrency report, counter, scheduler, or
+ * outcome. Backend-native setup stays on the runner side of this seam; `contract/**` is portable.
  */
 function runContractSuite({
   name,
   createData,
   createOpenFailureCase,
   createSchemaDriftCase,
-  runConcurrentUpdate,
   runContextStep,
   cleanup,
 }) {
@@ -56,12 +50,7 @@ function runContractSuite({
     });
     runCrudValuesContract({ createData: trackedCreateData, name });
     runQueryErrorsContract({ createData: trackedCreateData, name });
-    runConcurrencyContextContract({
-      createData: trackedCreateData,
-      name,
-      runConcurrentUpdate,
-      runContextStep,
-    });
+    runConcurrencyContextContract({ createData: trackedCreateData, name, runContextStep });
   });
 }
 

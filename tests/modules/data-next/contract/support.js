@@ -49,13 +49,14 @@ function expectTimestamp(value) {
 }
 
 /** Waits for a real wall-clock edge, so a later write's `updatedAt` can be asserted to move
- *  strictly forward. `Date.now()` has millisecond resolution, so a create and an update issued
- *  inside one millisecond legitimately share a timestamp. This waits for the clock itself to tick
- *  rather than for a fixed budget: a backend that never restamps `updatedAt` fails however long it
- *  waits, and a slow machine only makes the loop exit sooner. */
+ *  strictly forward. The monotonic deadline turns a frozen wall clock into an explicit failure. */
 async function advanceClock() {
   const start = Date.now();
-  while (Date.now() === start) await new Promise((resolve) => setTimeout(resolve, 1));
+  const deadline = performance.now() + 250;
+  while (Date.now() === start) {
+    if (performance.now() >= deadline) throw new Error('wall clock did not advance');
+    await new Promise((resolve) => setTimeout(resolve, 1));
+  }
 }
 
 export { advanceClock, declareUsers, expectDataError, expectTimestamp, userInput };

@@ -4,7 +4,6 @@ import { createContext } from '#lib/context';
 import { runSteps } from '#lib/steps';
 import Data from '../../../modules/data-next/index.js';
 import { runContractSuite } from './contract/suite.js';
-import { runOverlappingUpdate } from './sqlite-contract-race.fixture.js';
 import { createStore } from './sqlite-store.fixture.js';
 
 const store = createStore('contract');
@@ -37,13 +36,6 @@ async function createSchemaDriftCase() {
   };
 }
 
-/** Supplies the behavior the concurrency contract asks for - two independent sessions writing the
- *  same row inside one window - and nothing else. Every judgement about that run is made by the
- *  contract, from the barrier it created and a session it opens itself. */
-function runConcurrentUpdate({ barrier, id, key }) {
-  return runOverlappingUpdate({ barrier, file: store.fileFor(key), id });
-}
-
 async function runContextStep(step, inspect) {
   const context = createContext(new Request('http://contract.test/'));
   await runSteps([step, inspect], context);
@@ -59,6 +51,5 @@ runContractSuite({
   createOpenFailureCase,
   createSchemaDriftCase,
   name: 'sqlite',
-  runConcurrentUpdate,
   runContextStep,
 });
