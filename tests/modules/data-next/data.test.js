@@ -37,7 +37,6 @@ describe('Data - construction is zero I/O', () => {
 
   test('unsupported dialect open() failures roll back and remain retryable', async () => {
     const configs = [
-      { name: 'pg', dialect: 'postgres', url: 'postgres://localhost/db' },
       { name: 'documents', dialect: 'mongo', url: 'mongodb://localhost', database: 'app' },
     ];
 

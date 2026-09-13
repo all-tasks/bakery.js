@@ -3,11 +3,26 @@
 > **状态**：增量实现。本 README 仅描述当前实际已实现的内容。当前增量报告见
 > `docs.local/V0911-data-next-inc6-implementation.md`；此前的报告记录了此前的内容。
 
-`modules/data-next` 为应用提供一个 `Data` 实例：一个已配置的后端资源（目前为 SQLite；PostgreSQL 和
-MongoDB 已声明但尚未实现），它具有显式、可 await 的 `open()`/`close()` 生命周期、同步模型声明，以及受管理的
+`modules/data-next` 为应用提供一个 `Data` 实例：一个已配置的后端资源（目前为 SQLite 和 PostgreSQL；MongoDB
+已声明但尚未实现），它具有显式、可 await 的 `open()`/`close()` 生命周期、同步模型声明，以及受管理的
 native API + raw-driver 逃生出口。构造绝不执行 I/O，只有 `open()` 会执行。
 
 ## 设计目标
+
+## PostgreSQL
+
+请在消费应用中安装可选驱动：
+
+```sh
+bun add pg
+```
+
+```js
+const data = new Data({ name: 'events', dialect: 'postgres', url: process.env.DATABASE_URL });
+```
+
+`pg` 通过动态 import 加载，因此 SQLite 消费者不需要它。缺少驱动时，`open()` 会失败并给出安装命令。PostgreSQL
+schema 会在首次 model 使用时验证；不兼容的已有表会以 `schema_drift` 被拒绝，绝不自动迁移。
 
 - **一个 `Data` 实例 = 一个后端资源。** 不是连接注册表。
 - **显式生命周期。** 没有自动或惰性连接；`open()`/`close()` 是唯一的进入和退出方式。

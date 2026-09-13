@@ -1,0 +1,61 @@
+import type {
+  BackendSession,
+  ModelStore,
+  NormalizedModelDefinition,
+} from '../../internal/ports.js';
+import type { PostgresConfig } from '../../types.js';
+import { buildPostgresNative } from './native.js';
+import { buildReadPort, type Queryable } from './read.js';
+import { ensure } from './schema.js';
+import type { Pool } from './transaction.js';
+import { buildWritePort } from './write.js';
+
+function buildStore(pool: Queryable, definition: NormalizedModelDefinition): ModelStore {
+  const read = buildReadPort(pool, definition);
+  const write = buildWritePort(pool, definition);
+  return Object.freeze({
+    prepare: () => ensure(pool, definition),
+    find: read.find,
+    count: read.count,
+    exists: read.exists,
+    insert: write.insert,
+    updateById: write.updateById,
+    removeById: write.removeById,
+  });
+}
+async function openPostgresSession(
+  config: PostgresConfig,
+): Promise<Extract<BackendSession, { readonly kind: 'postgres' }>> {
+  let module: { Pool: new (config: { connectionString: string; options?: string }) => Pool };
+  try {
+    module = await import('pg');
+  } catch (error) {
+    throw new Error(
+      'PostgreSQL support requires the optional "pg" package. Install it with: bun add pg',
+      { cause: error },
+    );
+  }
+  const options =
+    typeof config.options === 'object' &&
+    config.options !== null &&
+    'schema' in config.options &&
+    typeof config.options.schema === 'string'
+      ? `-c search_path=${config.options.schema}`
+      : undefined;
+  const pool = new module.Pool({ connectionString: config.url, options });
+  try {
+    await pool.query('SELECT 1');
+  } catch (error) {
+    await pool.end();
+    throw error;
+  }
+  return Object.freeze({
+    kind: 'postgres' as const,
+    raw: pool,
+    native: buildPostgresNative(pool),
+    bindModel: (definition: NormalizedModelDefinition) => buildStore(pool, definition),
+    close: () => pool.end(),
+  });
+}
+
+export { openPostgresSession };

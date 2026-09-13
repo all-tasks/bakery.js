@@ -12,6 +12,20 @@ permissions:
 jobs:
   verify:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: bakery
+          POSTGRES_PASSWORD: bakery
+          POSTGRES_DB: bakery_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U bakery -d bakery_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
 
     steps:
       - name: Checkout code
@@ -44,3 +58,5 @@ jobs:
       # Full suite (Vitest + Bun tests) last.
       - name: Tests
         run: bun run test:all
+        env:
+          DATA_NEXT_PG_URL: postgres://bakery:bakery@127.0.0.1:5432/bakery_test

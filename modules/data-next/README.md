@@ -5,11 +5,27 @@
 > report; earlier reports cover what came before it.
 
 `modules/data-next` gives an application a `Data` instance: one configured backend resource
-(SQLite today; PostgreSQL and MongoDB are declared but not yet implemented) with an explicit,
+(SQLite and PostgreSQL today; MongoDB is declared but not yet implemented) with an explicit,
 awaitable `open()`/`close()` lifecycle, synchronous model declarations, and a managed-native +
 raw-driver escape hatch. Construction never performs I/O - only `open()` does.
 
 ## Design goals
+
+## PostgreSQL
+
+Install the optional driver in the consuming application:
+
+```sh
+bun add pg
+```
+
+```js
+const data = new Data({ name: 'events', dialect: 'postgres', url: process.env.DATABASE_URL });
+```
+
+`pg` is dynamically imported, so SQLite consumers do not need it. A missing driver makes `open()`
+fail with the installation command. PostgreSQL schemas are verified on first model use; incompatible
+existing tables are rejected as `schema_drift` and are never migrated automatically.
 
 - **One `Data` instance = one backend resource.** Not a registry of connections.
 - **Explicit lifecycle.** No automatic or lazy connection; `open()`/`close()` are the only ways in

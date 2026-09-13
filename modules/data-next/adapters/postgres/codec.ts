@@ -1,0 +1,36 @@
+import { DataError } from '../../errors.js';
+import type { FieldMeta, PortableRow, PortableValue } from '../../internal/ports.js';
+
+function encodeValue(field: FieldMeta, value: PortableValue): unknown {
+  if (value === null) return null;
+  if (field.isArray) return value;
+  if (field.base === 'json') return JSON.stringify(value);
+  return value;
+}
+
+function decodeValue(field: FieldMeta, value: unknown): PortableValue {
+  if (value === null) return null;
+  if (field.isArray || field.base === 'string') {
+    if (field.isArray && !Array.isArray(value))
+      throw new DataError('invalid_data', 'invalid stored array');
+    return value as PortableValue;
+  }
+  if (field.base === 'json')
+    return typeof value === 'string' ? JSON.parse(value) : (value as PortableValue);
+  if (field.base === 'number' && typeof value !== 'number')
+    throw new DataError('invalid_data', 'invalid stored number');
+  if (field.base === 'boolean' && typeof value !== 'boolean')
+    throw new DataError('invalid_data', 'invalid stored boolean');
+  return value as PortableValue;
+}
+
+function decodeRow(
+  fields: Readonly<Record<string, FieldMeta>>,
+  row: Record<string, unknown>,
+): PortableRow {
+  return Object.fromEntries(
+    Object.values(fields).map((field) => [field.name, decodeValue(field, row[field.name])]),
+  ) as PortableRow;
+}
+
+export { decodeRow, encodeValue };
