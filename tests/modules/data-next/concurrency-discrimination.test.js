@@ -64,11 +64,11 @@ async function assertConcurrentCommit(createData) {
   expectSingleWinner(evidence);
 }
 
-test('real sqlite gives one winner and one conflict across independent sessions', async () => {
+test('real sqlite gives one winner and one conflict across distinct Data handles', async () => {
   await assertConcurrentCommit(store.createData);
 });
 
-test('rejects a runner that returns the same session twice', async () => {
+test('rejects a runner that returns the same Data handle twice', async () => {
   let shared;
   const createData = ({ key } = {}) => {
     shared ??= store.createData({ key });

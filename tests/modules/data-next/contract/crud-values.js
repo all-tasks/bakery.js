@@ -83,11 +83,17 @@ function runCrudValuesContract({ createData, name }) {
       const created = await users.create(userInput('Ada'));
       const updated = await users.updateById(created.id, { active: false }, { revision: 1 });
       expect(updated).toMatchObject({ active: false, id: created.id, revision: 2 });
+      const advanced = await users.updateById(updated.id, { score: 2 }, { revision: 2 });
+      expect(advanced).toMatchObject({ active: false, id: created.id, revision: 3, score: 2 });
       const beforeConflict = await users.findById(created.id);
-      expect(beforeConflict).toMatchObject({ active: false, revision: 2, score: null });
+      expect(beforeConflict).toEqual(advanced);
       await advanceClock();
       await expectDataError(
-        users.updateById(created.id, { active: true, score: 9 }, { revision: 1 }),
+        users.updateById(created.id, { active: true, score: 9 }, { revision: 2 }),
+        'conflict',
+      );
+      await expectDataError(
+        users.updateById(created.id, { active: true, score: 9 }, { revision: 4 }),
         'conflict',
       );
       // A rejected business rule may not write half of its patch: re-read the row rather than treat

@@ -1,8 +1,11 @@
 import { afterEach, expect, test } from 'bun:test';
+import { Worker } from 'node:worker_threads';
 import Data, { DataError } from '../../../modules/data-next/index.js';
 
 const url = process.env.DATA_NEXT_PG_URL ?? 'postgres://bakery:bakery@127.0.0.1:55432/bakery_test';
 const schemas = new Set();
+const RACE_WORKER = new URL('./postgres-adapter-race.worker.js', import.meta.url);
+const RACE_TIMEOUT = 20_000;
 async function admin(sql) {
   const data = new Data({ name: 'admin', dialect: 'postgres', url });
   await data.open();
@@ -27,6 +30,73 @@ afterEach(async () => {
   for (const schema of schemas) await admin(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
   schemas.clear();
 });
+
+function waitForWorkers(workers) {
+  return Promise.all(
+    workers.map(
+      (worker) =>
+        new Promise((resolve, reject) => {
+          const timer = setTimeout(
+            () => reject(new Error('a PostgreSQL race worker timed out')),
+            RACE_TIMEOUT,
+          );
+          worker.once('message', (message) => {
+            clearTimeout(timer);
+            resolve(message);
+          });
+          worker.once('error', (error) => {
+            clearTimeout(timer);
+            reject(error);
+          });
+        }),
+    ),
+  );
+}
+
+async function releaseWhenReady(gate) {
+  const deadline = performance.now() + RACE_TIMEOUT;
+  while (Atomics.load(gate, 0) !== 2) {
+    if (performance.now() >= deadline)
+      throw new Error('PostgreSQL race workers did not open two connections');
+    await new Promise((resolve) => setTimeout(resolve, 1));
+  }
+  Atomics.store(gate, 1, 1);
+  Atomics.notify(gate, 1, 2);
+}
+
+test(
+  'PostgreSQL settles a real two-connection optimistic write race on one row',
+  async () => {
+    const schema = `inc8_native_${crypto.randomUUID().replaceAll('-', '')}`;
+    schemas.add(schema);
+    await admin(`CREATE SCHEMA "${schema}"`);
+    const seed = new Data({ name: 'seed', dialect: 'postgres', url, options: { schema } });
+    const users = seed.model('users', { fields: { name: 'string' } });
+    await seed.open();
+    const row = await users.create({ name: 'seed' });
+    await seed.close();
+
+    const gate = new Int32Array(new SharedArrayBuffer(2 * Int32Array.BYTES_PER_ELEMENT));
+    const workers = ['alpha', 'beta'].map(
+      (name) => new Worker(RACE_WORKER, { workerData: { gate, name, rowId: row.id, schema, url } }),
+    );
+    const outcomes = waitForWorkers(workers);
+    await releaseWhenReady(gate);
+    const results = await outcomes;
+    expect(Atomics.load(gate, 0)).toBe(2);
+    expect(Atomics.load(gate, 1)).toBe(1);
+    expect(results.map((result) => result.kind).sort()).toEqual(['conflict', 'updated']);
+    const winner = results.find((result) => result.kind === 'updated');
+    expect(winner.row).toMatchObject({ id: row.id, name: winner.name, revision: 2 });
+
+    const verify = new Data({ name: 'verify', dialect: 'postgres', url, options: { schema } });
+    const verifiedUsers = verify.model('users', { fields: { name: 'string' } });
+    await verify.open();
+    expect(await verifiedUsers.findById(row.id)).toEqual(winner.row);
+    await verify.close();
+  },
+  RACE_TIMEOUT,
+);
 
 test('PostgreSQL catalog uses native column types and verifies drift without DDL repair', async () => {
   const data = createData();
