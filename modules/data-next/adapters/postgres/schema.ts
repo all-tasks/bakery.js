@@ -17,7 +17,16 @@ function indexName(
   fields: readonly string[],
   unique: boolean,
 ): string {
-  return `data_next_${definition.storage.length}_${definition.storage}_${unique ? 'u' : 'n'}_${fields.map((field) => `${field.length}_${field}`).join('_')}`;
+  // PostgreSQL identifiers are capped at 63 bytes; MongoDB's 127-byte index-name cap needs the
+  // same approach. Names create indexes only: catalog verification matches index semantics below.
+  const source = `${definition.storage}\u0000${unique}\u0000${fields.join('\u0000')}`;
+  let first = 0x811c9dc5;
+  let second = 0x9e3779b9;
+  for (const character of source) {
+    first = Math.imul(first ^ character.charCodeAt(0), 0x01000193);
+    second = Math.imul(second ^ character.charCodeAt(0), 0x85ebca6b);
+  }
+  return `data_next_${(first >>> 0).toString(16)}${(second >>> 0).toString(16)}`;
 }
 async function indexProblems(
   database: Queryable,
@@ -38,14 +47,16 @@ async function indexProblems(
   );
   return definition.indexes.flatMap((index) => {
     const name = indexName(definition, index.fields, index.unique === true);
-    const present = indexes.rows.find((item) => item.index_name === name);
-    const fields = Array.isArray(present?.fields) ? present.fields : [];
-    if (!present) return [`missing index "${name}"`];
-    if (present.is_unique !== (index.unique === true)) return [`incompatible index "${name}"`];
-    if (
-      fields.length !== index.fields.length ||
-      fields.some((field, fieldIndex) => field !== index.fields[fieldIndex])
-    )
+    const sameFields = (item: Record<string, unknown>) => {
+      const fields = Array.isArray(item.fields) ? item.fields : [];
+      return (
+        fields.length === index.fields.length &&
+        fields.every((field, fieldIndex) => field === index.fields[fieldIndex])
+      );
+    };
+    const present = indexes.rows.filter(sameFields);
+    if (!present.length) return [`missing index "${name}"`];
+    if (!present.some((item) => item.is_unique === (index.unique === true)))
       return [`incompatible index "${name}"`];
     return [];
   });

@@ -38,7 +38,10 @@ class PostgresTransactionScope implements Queryable {
       try {
         await client.query('ROLLBACK');
       } catch (rollbackError) {
-        throw postgresError(rollbackError);
+        const normalized = postgresError(rollbackError);
+        throw new DataError(normalized.code, normalized.message, {
+          cause: new AggregateError([error, rollbackError], 'PostgreSQL rollback failed'),
+        });
       }
       throw error;
     } finally {

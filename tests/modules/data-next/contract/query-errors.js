@@ -81,6 +81,21 @@ function runQueryErrorsContract({ createData, name }) {
       await data.close();
     });
 
+    test('matches string prefixes with ASCII case folding only', async () => {
+      const data = createData();
+      const users = declareUsers(data);
+      await data.open();
+      await users.create(userInput('Ada'));
+      await users.create(userInput('ada-lower'));
+      await users.create(userInput('Bea'));
+      // This contract promises ASCII folding only; non-ASCII case folding remains backend-defined.
+      for (const prefix of ['ada', 'ADA']) {
+        const matched = await users.findMany({ where: { name: { startsWith: prefix } } });
+        expect(matched.map((row) => row.name).sort()).toEqual(['Ada', 'ada-lower']);
+      }
+      await data.close();
+    });
+
     test('findOne returns the matching row and null for a miss', async () => {
       const data = createData();
       const users = declareUsers(data);
@@ -106,6 +121,21 @@ function runQueryErrorsContract({ createData, name }) {
         'Bea',
         'Ada',
       ]);
+      await data.close();
+    });
+
+    test('orders null values first for ascending and last for descending results', async () => {
+      const data = createData();
+      const users = declareUsers(data);
+      await data.open();
+      await users.create(userInput('null-a', { score: null }));
+      await users.create(userInput('one', { score: 1 }));
+      await users.create(userInput('two', { score: 2 }));
+      await users.create(userInput('null-b', { score: null }));
+      const asc = await users.findMany({ orderBy: { score: 'asc' } });
+      const desc = await users.findMany({ orderBy: { score: 'desc' } });
+      expect(asc.map((row) => row.score)).toEqual([null, null, 1, 2]);
+      expect(desc.map((row) => row.score)).toEqual([2, 1, null, null]);
       await data.close();
     });
 

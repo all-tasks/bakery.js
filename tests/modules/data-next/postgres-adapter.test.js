@@ -1,5 +1,9 @@
 import { afterEach, expect, test } from 'bun:test';
+import { renameSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { Worker } from 'node:worker_threads';
+import { decodeRow } from '../../../modules/data-next/adapters/postgres/codec.js';
+import { PostgresTransactionScope } from '../../../modules/data-next/adapters/postgres/transaction.js';
 import Data, { DataError } from '../../../modules/data-next/index.js';
 
 const url = process.env.DATA_NEXT_PG_URL ?? 'postgres://bakery:bakery@127.0.0.1:55432/bakery_test';
@@ -14,6 +18,14 @@ async function admin(sql) {
   } finally {
     await data.close();
   }
+}
+async function declaredIndexName(data, storage) {
+  const indexes = await data.native.query(
+    'SELECT indexname FROM pg_indexes WHERE schemaname = current_schema() AND tablename = $1 AND indexname <> $2',
+    [storage, `${storage}_pkey`],
+  );
+  expect(indexes).toHaveLength(1);
+  return indexes[0].indexname;
 }
 function createData() {
   const schema = `inc8_native_${crypto.randomUUID().replaceAll('-', '')}`;
@@ -187,7 +199,8 @@ test('PostgreSQL schema verification rejects a missing declared index without re
   });
   await data.open();
   await users.findMany();
-  await data.native.run('DROP INDEX "data_next_5_users_n_4_name"');
+  const indexName = await declaredIndexName(data, 'users');
+  await data.native.run(`DROP INDEX "${indexName}"`);
   const schema = [...schemas][0];
   await data.close();
   const drifted = new Data({ name: 'drift', dialect: 'postgres', url, options: { schema } });
@@ -199,7 +212,8 @@ test('PostgreSQL schema verification rejects a missing declared index without re
   await expect(driftedUsers.findMany()).rejects.toMatchObject({ code: 'schema_drift' });
   expect(
     await drifted.native.query(
-      "SELECT 1 FROM pg_indexes WHERE schemaname = current_schema() AND indexname = 'data_next_5_users_n_4_name'",
+      'SELECT 1 FROM pg_indexes WHERE schemaname = current_schema() AND indexname = $1',
+      [indexName],
     ),
   ).toEqual([]);
   await drifted.close();
@@ -213,8 +227,9 @@ test('PostgreSQL schema verification rejects declared index uniqueness drift', a
   });
   await data.open();
   await users.findMany();
-  await data.native.run('DROP INDEX "data_next_5_users_u_4_name"');
-  await data.native.run('CREATE INDEX "data_next_5_users_u_4_name" ON users (name)');
+  const indexName = await declaredIndexName(data, 'users');
+  await data.native.run(`DROP INDEX "${indexName}"`);
+  await data.native.run(`CREATE INDEX "${indexName}" ON users (name)`);
   const schema = [...schemas][0];
   await data.close();
   const drifted = new Data({ name: 'drift', dialect: 'postgres', url, options: { schema } });
@@ -226,7 +241,8 @@ test('PostgreSQL schema verification rejects declared index uniqueness drift', a
   await expect(driftedUsers.findMany()).rejects.toMatchObject({ code: 'schema_drift' });
   expect(
     await drifted.native.query(
-      "SELECT indexdef FROM pg_indexes WHERE schemaname = current_schema() AND indexname = 'data_next_5_users_u_4_name'",
+      'SELECT indexdef FROM pg_indexes WHERE schemaname = current_schema() AND indexname = $1',
+      [indexName],
     ),
   ).toEqual([expect.objectContaining({ indexdef: expect.not.stringContaining('UNIQUE') })]);
   await drifted.close();
@@ -240,8 +256,9 @@ test('PostgreSQL schema verification rejects declared index field drift', async 
   });
   await data.open();
   await users.findMany();
-  await data.native.run('DROP INDEX "data_next_5_users_n_4_name"');
-  await data.native.run('CREATE INDEX "data_next_5_users_n_4_name" ON users (alias)');
+  const indexName = await declaredIndexName(data, 'users');
+  await data.native.run(`DROP INDEX "${indexName}"`);
+  await data.native.run(`CREATE INDEX "${indexName}" ON users (alias)`);
   const schema = [...schemas][0];
   await data.close();
   const drifted = new Data({ name: 'drift', dialect: 'postgres', url, options: { schema } });
@@ -253,13 +270,14 @@ test('PostgreSQL schema verification rejects declared index field drift', async 
   await expect(driftedUsers.findMany()).rejects.toMatchObject({ code: 'schema_drift' });
   expect(
     await drifted.native.query(
-      "SELECT indexdef FROM pg_indexes WHERE schemaname = current_schema() AND indexname = 'data_next_5_users_n_4_name'",
+      'SELECT indexdef FROM pg_indexes WHERE schemaname = current_schema() AND indexname = $1',
+      [indexName],
     ),
   ).toEqual([expect.objectContaining({ indexdef: expect.stringContaining('(alias)') })]);
   await drifted.close();
 });
 
-test('PostgreSQL error mapper preserves SQLSTATE cause and optional-driver error explains installation', async () => {
+test('PostgreSQL error mapper preserves the SQLSTATE cause', async () => {
   const data = createData();
   const users = data.model('users', {
     fields: { name: 'string' },
@@ -271,4 +289,110 @@ test('PostgreSQL error mapper preserves SQLSTATE cause and optional-driver error
   expect(error).toBeInstanceOf(DataError);
   expect(error).toMatchObject({ code: 'unique_violation', cause: { code: '23505' } });
   await data.close();
+});
+
+test('PostgreSQL reopens a long composite-index declaration and retains drift detection', async () => {
+  const data = createData();
+  const definition = {
+    fields: { createdAtBucket: 'string', organizationId: 'string' },
+    indexes: [{ fields: ['organizationId', 'createdAtBucket'], unique: true }],
+    storage: 'notificationSubscription',
+  };
+  const model = data.model('subscriptions', definition);
+  await data.open();
+  await model.findMany();
+  const indexName = await declaredIndexName(data, definition.storage);
+  expect(Buffer.byteLength(indexName)).toBeLessThanOrEqual(63);
+  const schema = [...schemas][0];
+  await data.close();
+
+  const reopened = new Data({ name: 'reopened', dialect: 'postgres', url, options: { schema } });
+  const reopenedModel = reopened.model('subscriptions', definition);
+  await reopened.open();
+  expect(await reopenedModel.findMany()).toEqual([]);
+  await reopened.native.run(`DROP INDEX "${indexName}"`);
+  await reopened.close();
+  const drifted = new Data({ name: 'drifted', dialect: 'postgres', url, options: { schema } });
+  const driftedModel = drifted.model('subscriptions', definition);
+  await drifted.open();
+  await expect(driftedModel.findMany()).rejects.toMatchObject({ code: 'schema_drift' });
+  await drifted.close();
+});
+
+test('PostgreSQL rejects schema options that are not bare identifiers', async () => {
+  const data = new Data({
+    name: 'unsafe-schema',
+    dialect: 'postgres',
+    url,
+    options: { schema: 'public -c statement_timeout=1ms' },
+  });
+  await expect(data.open()).rejects.toMatchObject({
+    code: 'invalid_data',
+    message: 'PostgreSQL schema option must be a bare identifier',
+  });
+  await data.close();
+});
+
+test('PostgreSQL decode rejects a stored null for a non-nullable field', () => {
+  expect(() =>
+    decodeRow(
+      { name: { base: 'string', isArray: false, name: 'name', nullable: false } },
+      { name: null },
+    ),
+  ).toThrow(DataError);
+});
+
+test('PostgreSQL retains the operation error when rollback also fails', async () => {
+  const operationError = new Error('operation failed');
+  const rollbackError = Object.assign(new Error('rollback failed'), { code: 'XX000' });
+  const client = {
+    async query(sql) {
+      if (sql === 'ROLLBACK') throw rollbackError;
+      if (sql === 'BEGIN') return { rows: [] };
+      throw operationError;
+    },
+    release() {},
+  };
+  const scope = new PostgresTransactionScope({
+    connect: async () => client,
+    end: async () => {},
+    query: client.query,
+  });
+  const error = await scope
+    .transaction(async (activeClient) => {
+      await activeClient.query('operation');
+    })
+    .catch((reason) => reason);
+  expect(error).toBeInstanceOf(DataError);
+  expect(error.cause).toBeInstanceOf(AggregateError);
+  expect(error.cause.errors).toEqual([operationError, rollbackError]);
+});
+
+test('PostgreSQL missing-driver failure is a DataError with the installation command', async () => {
+  const packagePath = fileURLToPath(new URL('../../../node_modules/pg', import.meta.url));
+  const hiddenPath = `${packagePath}-data-next-missing-${crypto.randomUUID()}`;
+  try {
+    renameSync(packagePath, hiddenPath);
+    const entry = new URL('../../../modules/data-next/adapters/postgres/open.ts', import.meta.url)
+      .href;
+    const script = `import { openPostgresSession } from ${JSON.stringify(entry)};
+try { await openPostgresSession({ name: 'missing', dialect: 'postgres', url: 'postgres://ignored' }); }
+catch (error) { console.log(JSON.stringify({ code: error.code, name: error.constructor.name, message: error.message, cause: error.cause?.constructor?.name })); }`;
+    const child = Bun.spawn({
+      cmd: [process.execPath, '--eval', script],
+      stdout: 'pipe',
+      stderr: 'pipe',
+    });
+    const output = await new Response(child.stdout).text();
+    const errorOutput = await new Response(child.stderr).text();
+    expect({ exitCode: await child.exited, errorOutput, output }).toMatchObject({ exitCode: 0 });
+    expect(JSON.parse(output)).toMatchObject({
+      code: 'unsupported',
+      name: 'DataError',
+      message: expect.stringContaining('bun add pg'),
+      cause: expect.any(String),
+    });
+  } finally {
+    renameSync(hiddenPath, packagePath);
+  }
 });

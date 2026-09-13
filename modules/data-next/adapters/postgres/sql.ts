@@ -43,7 +43,7 @@ function condition(
     .replaceAll('%', '\\%')
     .replaceAll('_', '\\_');
   params.push(`${escaped}%`);
-  return `${column} LIKE $${params.length} ESCAPE '\\'`;
+  return `${column} ILIKE $${params.length} ESCAPE '\\'`;
 }
 function compileWhere(definition: NormalizedModelDefinition, where: WhereClause = []): CompiledSql {
   const params: unknown[] = [];
@@ -58,7 +58,10 @@ function compileFind(definition: NormalizedModelDefinition, query: ResolvedQuery
   const compiled = compileWhere(definition, query.where);
   const params = [...compiled.params];
   const order = query.orderBy
-    ?.map(({ field, direction }) => `${quoteIdentifier(field)} ${direction.toUpperCase()}`)
+    ?.map(
+      ({ field, direction }) =>
+        `${quoteIdentifier(field)} ${direction.toUpperCase()} NULLS ${direction === 'asc' ? 'FIRST' : 'LAST'}`,
+    )
     .join(', ');
   let sql = compiled.sql + (order ? ` ORDER BY ${order}` : '');
   if (query.limit !== undefined) {

@@ -62,6 +62,32 @@ function runCrudValuesContract({ createData, name }) {
       await data.close();
     });
 
+    test('round-trips every JSON top-level scalar without changing its type', async () => {
+      const data = createData();
+      const users = declareUsers(data);
+      const values = ['hello', '', '123', '{"a":1}', 'true', 'null', null];
+      await data.open();
+      for (const [index, meta] of values.entries()) {
+        const created = await users.create(userInput(`json-scalar-${index}`, { meta }));
+        const found = await users.findById(created.id);
+        expect(found).not.toBeNull();
+        expect(found.meta).toBe(meta);
+        expect(typeof found.meta).toBe(typeof meta);
+      }
+      await data.close();
+    });
+
+    test('returns frozen portable rows', async () => {
+      const data = createData();
+      const users = declareUsers(data);
+      await data.open();
+      const created = await users.create(userInput('frozen'));
+      const found = await users.findById(created.id);
+      expect(Object.isFrozen(created)).toBe(true);
+      expect(Object.isFrozen(found)).toBe(true);
+      await data.close();
+    });
+
     test('moves updatedAt forward on write and never restamps createdAt', async () => {
       const data = createData();
       const users = declareUsers(data);

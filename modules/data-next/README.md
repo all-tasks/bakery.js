@@ -11,6 +11,16 @@ raw-driver escape hatch. Construction never performs I/O - only `open()` does.
 
 ## Design goals
 
+- **One `Data` instance = one backend resource.** Not a registry of connections.
+- **Explicit lifecycle.** No automatic or lazy connection; `open()`/`close()` are the only ways in
+  and out.
+- **A portable model contract.** Declarations look the same across backends; each adapter is
+  responsible for making that contract real on its own driver.
+- **Managed native + a final raw escape hatch**, for when the portable contract cannot express
+  what you need.
+- **Adapters are vertical slices.** Each backend owns its driver, schema inspection, and codec; no
+  shared "generic SQL" layer is built ahead of a second relational adapter actually needing one.
+
 ## PostgreSQL
 
 Install the optional driver in the consuming application:
@@ -25,17 +35,9 @@ const data = new Data({ name: 'events', dialect: 'postgres', url: process.env.DA
 
 `pg` is dynamically imported, so SQLite consumers do not need it. A missing driver makes `open()`
 fail with the installation command. PostgreSQL schemas are verified on first model use; incompatible
-existing tables are rejected as `schema_drift` and are never migrated automatically.
-
-- **One `Data` instance = one backend resource.** Not a registry of connections.
-- **Explicit lifecycle.** No automatic or lazy connection; `open()`/`close()` are the only ways in
-  and out.
-- **A portable model contract.** Declarations look the same across backends; each adapter is
-  responsible for making that contract real on its own driver.
-- **Managed native + a final raw escape hatch**, for when the portable contract cannot express
-  what you need.
-- **Adapters are vertical slices.** Each backend owns its driver, schema inspection, and codec; no
-  shared "generic SQL" layer is built ahead of a second relational adapter actually needing one.
+existing tables are rejected as `schema_drift` and are never migrated automatically. Portable `startsWith`
+uses ASCII-only case-insensitive matching; non-ASCII case folding is not promised. Portable rows are frozen,
+and `orderBy` places nulls first for ascending order and last for descending order.
 
 ## Current status
 

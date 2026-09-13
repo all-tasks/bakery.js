@@ -9,6 +9,13 @@ native API + raw-driver 逃生出口。构造绝不执行 I/O，只有 `open()` 
 
 ## 设计目标
 
+- **一个 `Data` 实例 = 一个后端资源。** 不是连接注册表。
+- **显式生命周期。** 没有自动或惰性连接；`open()`/`close()` 是唯一的进入和退出方式。
+- **可移植的模型契约。** 声明在不同后端上保持相同；每个适配器负责在自己的 driver 上实现该契约。
+- **受管理的 native API + 最终 raw 逃生出口**，用于可移植契约无法表达的需求。
+- **适配器是纵向切片。** 每个后端拥有自己的 driver、schema 检查和 codec；在第二个关系型适配器真正需要之前，
+  不会预先构建共享的“通用 SQL”层。
+
 ## PostgreSQL
 
 请在消费应用中安装可选驱动：
@@ -22,14 +29,9 @@ const data = new Data({ name: 'events', dialect: 'postgres', url: process.env.DA
 ```
 
 `pg` 通过动态 import 加载，因此 SQLite 消费者不需要它。缺少驱动时，`open()` 会失败并给出安装命令。PostgreSQL
-schema 会在首次 model 使用时验证；不兼容的已有表会以 `schema_drift` 被拒绝，绝不自动迁移。
-
-- **一个 `Data` 实例 = 一个后端资源。** 不是连接注册表。
-- **显式生命周期。** 没有自动或惰性连接；`open()`/`close()` 是唯一的进入和退出方式。
-- **可移植的模型契约。** 声明在不同后端上保持相同；每个适配器负责在自己的 driver 上实现该契约。
-- **受管理的 native API + 最终 raw 逃生出口**，用于可移植契约无法表达的需求。
-- **适配器是纵向切片。** 每个后端拥有自己的 driver、schema 检查和 codec；在第二个关系型适配器真正需要之前，
-  不会预先构建共享的“通用 SQL”层。
+schema 会在首次 model 使用时验证；不兼容的已有表会以 `schema_drift` 被拒绝，绝不自动迁移。可移植的 `startsWith`
+仅承诺 ASCII 范围内的大小写不敏感匹配；不承诺非 ASCII 大小写折叠。可移植行会被冻结，`orderBy` 升序时将 null
+置前、降序时将 null 置后。
 
 ## 当前状态
 

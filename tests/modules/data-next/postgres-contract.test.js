@@ -42,10 +42,14 @@ function wrappedCreate(options) {
 function createOpenFailureCase() {
   const database = `inc8_${crypto.randomUUID().replaceAll('-', '')}`;
   databases.add(database);
+  const databaseUrl = new URL(url);
+  databaseUrl.pathname = `/${database}`;
+  databaseUrl.search = '';
+  databaseUrl.hash = '';
   const data = new Data({
     name: 'bad',
     dialect: 'postgres',
-    url: `${url.slice(0, url.lastIndexOf('/') + 1)}${database}`,
+    url: databaseUrl.toString(),
   });
   return {
     data,
