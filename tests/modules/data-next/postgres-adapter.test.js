@@ -65,38 +65,111 @@ function waitForWorkers(workers) {
   );
 }
 
-async function releaseWhenReady(gate) {
-  const deadline = performance.now() + RACE_TIMEOUT;
-  while (Atomics.load(gate, 0) !== 2) {
-    if (performance.now() >= deadline)
-      throw new Error('PostgreSQL race workers did not open two connections');
-    await new Promise((resolve) => setTimeout(resolve, 1));
+function withAppName(base, name) {
+  return `${base}${base.includes('?') ? '&' : '?'}application_name=${name}`;
+}
+
+// Polls `pg_stat_activity` for the given connection until it observes that backend stuck on a
+// row lock (`wait_event_type = 'Lock'`), or gives up after `timeoutMs`. This is the physical
+// overlap evidence: a backend cannot show up here unless its UPDATE has actually been dispatched
+// to PostgreSQL and is genuinely blocked behind another transaction's uncommitted write.
+async function waitForLockWait(native, applicationName, timeoutMs) {
+  const deadline = performance.now() + timeoutMs;
+  while (performance.now() < deadline) {
+    const rows = await native.query(
+      'SELECT wait_event_type FROM pg_stat_activity WHERE application_name = $1',
+      [applicationName],
+    );
+    const blocked = rows.find((row) => row.wait_event_type === 'Lock');
+    if (blocked) return blocked;
+    await new Promise((resolve) => setTimeout(resolve, 5));
   }
-  Atomics.store(gate, 1, 1);
-  Atomics.notify(gate, 1, 2);
+  return null;
+}
+
+// Same probe as `waitForLockWait`, but run continuously across the exact window in which
+// `settle` resolves, instead of stopping at the first miss. Used by the negative control, where
+// the claim is "this backend is never seen waiting on a lock" - a single poll could get lucky by
+// sampling too early or too late, so this keeps sampling for the entire real execution window.
+async function observeLockWaitUntilSettled(native, applicationName, settle) {
+  let sawLock = false;
+  let done = false;
+  settle.finally(() => {
+    done = true;
+  });
+  while (!done) {
+    const rows = await native.query(
+      'SELECT wait_event_type FROM pg_stat_activity WHERE application_name = $1',
+      [applicationName],
+    );
+    if (rows.some((row) => row.wait_event_type === 'Lock')) {
+      sawLock = true;
+      break;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 2));
+  }
+  return sawLock;
+}
+
+async function seedRaceRow() {
+  const schema = `inc8_native_${crypto.randomUUID().replaceAll('-', '')}`;
+  schemas.add(schema);
+  await admin(`CREATE SCHEMA "${schema}"`);
+  const seed = new Data({ name: 'seed', dialect: 'postgres', url, options: { schema } });
+  const users = seed.model('users', { fields: { name: 'string' } });
+  await seed.open();
+  const row = await users.create({ name: 'seed' });
+  await seed.close();
+  return { schema, row };
 }
 
 test(
-  'PostgreSQL settles a real two-connection optimistic write race on one row',
+  'PostgreSQL settles a real two-connection optimistic write race with an observed lock-wait overlap',
   async () => {
-    const schema = `inc8_native_${crypto.randomUUID().replaceAll('-', '')}`;
-    schemas.add(schema);
-    await admin(`CREATE SCHEMA "${schema}"`);
-    const seed = new Data({ name: 'seed', dialect: 'postgres', url, options: { schema } });
-    const users = seed.model('users', { fields: { name: 'string' } });
-    await seed.open();
-    const row = await users.create({ name: 'seed' });
-    await seed.close();
+    const { schema, row } = await seedRaceRow();
+    const gate = new Int32Array(new SharedArrayBuffer(3 * Int32Array.BYTES_PER_ELEMENT));
+    const alpha = new Worker(RACE_WORKER, {
+      workerData: {
+        role: 'alpha',
+        gate,
+        name: 'alpha',
+        rowId: row.id,
+        schema,
+        url: withAppName(url, 'race_alpha_overlap'),
+      },
+    });
+    const beta = new Worker(RACE_WORKER, {
+      workerData: {
+        role: 'beta',
+        mode: 'overlap',
+        gate,
+        name: 'beta',
+        rowId: row.id,
+        schema,
+        url: withAppName(url, 'race_beta_overlap'),
+      },
+    });
+    const outcomes = waitForWorkers([alpha, beta]);
 
-    const gate = new Int32Array(new SharedArrayBuffer(2 * Int32Array.BYTES_PER_ELEMENT));
-    const workers = ['alpha', 'beta'].map(
-      (name) => new Worker(RACE_WORKER, { workerData: { gate, name, rowId: row.id, schema, url } }),
-    );
-    const outcomes = waitForWorkers(workers);
-    await releaseWhenReady(gate);
-    const results = await outcomes;
-    expect(Atomics.load(gate, 0)).toBe(2);
-    expect(Atomics.load(gate, 1)).toBe(1);
+    const observer = new Data({ name: 'observer', dialect: 'postgres', url });
+    await observer.open();
+    let results;
+    try {
+      const lockEvidence = await waitForLockWait(
+        observer.native,
+        'race_beta_overlap',
+        RACE_TIMEOUT,
+      );
+      // The hard evidence: beta's UPDATE has actually been sent to PostgreSQL and is physically
+      // blocked on the row lock alpha is still holding inside its uncommitted transaction.
+      expect(lockEvidence).toEqual({ wait_event_type: 'Lock' });
+
+      Atomics.store(gate, 1, 1);
+      Atomics.notify(gate, 1);
+      results = await outcomes;
+    } finally {
+      await observer.close();
+    }
     expect(results.map((result) => result.kind).sort()).toEqual(['conflict', 'updated']);
     const winner = results.find((result) => result.kind === 'updated');
     expect(winner.row).toMatchObject({ id: row.id, name: winner.name, revision: 2 });
@@ -106,6 +179,58 @@ test(
     await verify.open();
     expect(await verifiedUsers.findById(row.id)).toEqual(winner.row);
     await verify.close();
+  },
+  RACE_TIMEOUT,
+);
+
+test(
+  'PostgreSQL strict-serial updates never trip the lock-wait probe, proving it discriminates real overlap',
+  async () => {
+    const { schema, row } = await seedRaceRow();
+    const gate = new Int32Array(new SharedArrayBuffer(3 * Int32Array.BYTES_PER_ELEMENT));
+    const alpha = new Worker(RACE_WORKER, {
+      workerData: {
+        role: 'alpha',
+        gate,
+        name: 'alpha',
+        rowId: row.id,
+        schema,
+        url: withAppName(url, 'race_alpha_serial'),
+      },
+    });
+    const beta = new Worker(RACE_WORKER, {
+      workerData: {
+        role: 'beta',
+        mode: 'serial',
+        gate,
+        name: 'beta',
+        rowId: row.id,
+        schema,
+        url: withAppName(url, 'race_beta_serial'),
+      },
+    });
+    const outcomes = waitForWorkers([alpha, beta]);
+    // Beta only starts once alpha's transaction has fully committed (see the worker's `serial`
+    // mode), so there is nothing stopping alpha from being released immediately.
+    Atomics.store(gate, 1, 1);
+    Atomics.notify(gate, 1);
+
+    const observer = new Data({ name: 'observer', dialect: 'postgres', url });
+    await observer.open();
+    let sawLock;
+    let results;
+    try {
+      sawLock = await observeLockWaitUntilSettled(observer.native, 'race_beta_serial', outcomes);
+      results = await outcomes;
+    } finally {
+      await observer.close();
+    }
+    // This is the negative-control proof required alongside F-1: applying the exact same
+    // lock-wait probe to a strictly serial pair of updates (beta only starts after alpha has
+    // fully committed) never observes a lock wait. If it did, the probe above would be unable to
+    // tell a real race from sequential execution - exactly the gap this fix closes.
+    expect(sawLock).toBe(false);
+    expect(results.map((result) => result.kind).sort()).toEqual(['conflict', 'updated']);
   },
   RACE_TIMEOUT,
 );

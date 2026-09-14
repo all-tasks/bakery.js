@@ -128,9 +128,12 @@ function runQueryErrorsContract({ createData, name }) {
       const data = createData();
       const users = declareUsers(data);
       await data.open();
+      // Non-null values are inserted in descending (2, then 1) order on purpose: a backend that
+      // ignores `orderBy` and just returns insertion order would produce [null, 2, 1, null] here,
+      // which fails both assertions below - insertion order ascending would have passed them.
       await users.create(userInput('null-a', { score: null }));
-      await users.create(userInput('one', { score: 1 }));
       await users.create(userInput('two', { score: 2 }));
+      await users.create(userInput('one', { score: 1 }));
       await users.create(userInput('null-b', { score: null }));
       const asc = await users.findMany({ orderBy: { score: 'asc' } });
       const desc = await users.findMany({ orderBy: { score: 'desc' } });
