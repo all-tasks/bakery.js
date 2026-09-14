@@ -19,7 +19,7 @@ import { DataError } from './errors.js';
 import { createContextStep } from './internal/context.js';
 import { declareModel } from './internal/declaration.js';
 import { DataLifecycle } from './internal/lifecycle.js';
-import { ManagedSqlNative } from './internal/managedNative.js';
+import { ManagedMongoNative, ManagedSqlNative } from './internal/managedNative.js';
 import { establishSession } from './internal/openers.js';
 import type {
   BackendSession,
@@ -86,21 +86,6 @@ function assertValidConfig(config: unknown): asserts config is DataConfig {
     );
   }
   validate(record);
-}
-
-// `MongoNative.collection()` is synchronous by contract (see internal/ports.ts), which a
-// lease-gated (necessarily async) facade cannot honor - and `establishSession()` does not
-// implement `mongo` yet, so `open()` always rejects first and this can never actually be reached
-// through the public API. A plain always-`unsupported` stand-in keeps `native`'s return type
-// honest without building a facade for an unreachable case (see internal/managedNative.ts's header).
-function buildUnsupportedMongoNative(): MongoNative {
-  const unsupported = (): never => {
-    throw new DataError('unsupported', 'Data dialect "mongo" is not implemented yet');
-  };
-  return {
-    collection: unsupported,
-    command: async () => unsupported(),
-  };
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -301,7 +286,7 @@ class Data {
     this.#config = config;
     this.#nativeFacade =
       config.dialect === 'mongo'
-        ? buildUnsupportedMongoNative()
+        ? new ManagedMongoNative(this.#lifecycle)
         : new ManagedSqlNative(this.#lifecycle);
   }
 

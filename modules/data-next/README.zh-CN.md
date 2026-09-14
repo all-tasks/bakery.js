@@ -1,10 +1,10 @@
 # Data 模块
 
 > **状态**：增量实现。本 README 仅描述当前实际已实现的内容。当前增量报告见
-> `docs.local/V0911-data-next-inc6-implementation.md`；此前的报告记录了此前的内容。
+> `docs.local/V0911-data-next-inc9.md`；此前的报告记录了此前的内容。
 
-`modules/data-next` 为应用提供一个 `Data` 实例：一个已配置的后端资源（目前为 SQLite 和 PostgreSQL；MongoDB
-已声明但尚未实现），它具有显式、可 await 的 `open()`/`close()` 生命周期、同步模型声明，以及受管理的
+`modules/data-next` 为应用提供一个 `Data` 实例：一个已配置的后端资源（目前为 SQLite、PostgreSQL 和
+MongoDB），它具有显式、可 await 的 `open()`/`close()` 生命周期、同步模型声明，以及受管理的
 native API + raw-driver 逃生出口。构造绝不执行 I/O，只有 `open()` 会执行。
 
 ## 设计目标
@@ -33,12 +33,56 @@ schema 会在首次 model 使用时验证；不兼容的已有表会以 `schema_
 仅承诺 ASCII 范围内的大小写不敏感匹配；不承诺非 ASCII 大小写折叠。可移植行会被冻结，`orderBy` 升序时将 null
 置前、降序时将 null 置后。
 
+直接运行 PostgreSQL 演练（需要一个可达的服务器——启动命令见该 demo 自身的错误提示）：
+
+```bash
+bun demos/18.data-next/postgres.js
+```
+
+## MongoDB
+
+请在消费应用中安装可选驱动：
+
+```sh
+bun add mongodb
+```
+
+```js
+const data = new Data({
+  name: 'events',
+  dialect: 'mongo',
+  url: process.env.MONGO_URL,
+  database: 'app',
+});
+```
+
+`mongodb` 通过动态 import 加载，因此 SQLite/PostgreSQL 消费者不需要它。缺少驱动时，`open()` 会失败并给出
+安装命令（`bun add mongodb`）。MongoDB 没有列/表目录可用于校验声明，因此 schema 校验改为在每个 database 内
+保存一份自描述的元数据快照（集合 `__data_next_schema`），记录上一次被接受的声明，并在每次 `prepare()` 时比对；
+声明的索引（含唯一性）还会额外对照 MongoDB 自身的实时 `listIndexes()` 目录进行交叉校验，独立于该元数据——
+即使不改动元数据，单独 drop 或修改一个真实索引也会让校验失败。两条路径都绝不会迁移或修复已有的数据或索引：
+不兼容的已有集合会以 `schema_drift` 被拒绝。框架拥有的 `id` 是一个普通字符串，以 MongoDB 自身的 `_id` 存储
+（绝不以 `ObjectId` 暴露）；`updateById()` 使用单次原子 `findOneAndUpdate`——绝不是先读后写。
+
+本适配器与 SQLite、PostgreSQL 适配器钉死同样三条可移植语义：
+
+- 可移植的 `startsWith` 仅承诺 ASCII 范围内的大小写不敏感匹配；不承诺非 ASCII 大小写折叠。
+- `orderBy` 升序时将 null 置前、降序时将 null 置后。
+- 可移植行会被冻结。
+
+直接运行 MongoDB 演练（需要一个可达的服务器——启动命令见该 demo 自身的错误提示）：
+
+```bash
+bun demos/18.data-next/mongo.js
+```
+
 ## 当前状态
 
 当前可用：
 
 - `new Data(config)`：同步、零 I/O。SQLite 的 `config` 为 `{ name, dialect: 'sqlite', file? }`（`file` 默认为
-  `:memory:`），或结构经校验的 `postgres`/`mongo` 形状（构造时接受；使用时抛错，见下文）。
+  `:memory:`）；PostgreSQL 为 `{ name, dialect: 'postgres', url, options? }`（见上文“PostgreSQL”）；MongoDB
+  为 `{ name, dialect: 'mongo', url, database, options? }`（见上文“MongoDB”）。
 - `await data.open()`：建立后端会话。
 - `await data.close()`：幂等且终结；已关闭的 `Data` 实例不能重新打开。始终可用，包括 `open()` 调用仍在进行时。
 - `data.model(name, definition)`：同步、零 I/O，可在 `open()` 前后调用。它返回一个公开的 `Model` 句柄。一个模型
@@ -90,7 +134,6 @@ schema 会在首次 model 使用时验证；不兼容的已有表会以 `schema_
 
 尚未实现：
 
-- PostgreSQL 和 MongoDB 会话。它们的 config 形状会校验，但 `open()` 抛出 `DataError('unsupported')`。
 - 可观测性：`native` 调用尚不会发出仅元数据的 observation event（见 `internal/ports.ts` 的 `Observer` 占位符）——
   这是延后的、更广泛的 Bakery 生命周期和可观测性工作，不是本增量所接入的内容。
 - 由宿主驱动且可 await 的关闭回调（例如 `open({ closeWith })` 向 Bakery 实例注册 `Data#close`，以便正在关闭的 Bakery
@@ -127,8 +170,8 @@ BigInt、非有限数和循环 JSON 值均以 `invalid_data` 拒绝。JSON 或�
 
 **可空表示"可以显式为 `null`"，而不是"可选"。** `'string?'` 只是放宽了取值范围，并不允许省略该字段。
 `create()` 对遗漏的可空字段会像遗漏非空字段一样拒绝，报 `invalid_data: missing required field "..."`——
-要存储"缺省值"请显式写 `field: null`。这是刻意设计：每个后端（SQLite，以及本契约面向的 Postgres/Mongo
-适配器）都存储同一种完整行结构，避免可空字段在一个后端是"存在且为 null"，在另一个后端却干脆"不存在"的分叉。
+要存储"缺省值"请显式写 `field: null`。这是刻意设计：每个后端（SQLite、PostgreSQL、MongoDB）都存储
+同一种完整行结构，避免可空字段在一个后端是"存在且为 null"，在另一个后端却干脆"不存在"的分叉。
 
 ```ts
 bakery.add(data.context());

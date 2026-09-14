@@ -35,21 +35,6 @@ describe('Data - construction is zero I/O', () => {
     expect(() => new Data('sqlite')).toThrow(TypeError);
   });
 
-  test('unsupported dialect open() failures roll back and remain retryable', async () => {
-    const configs = [
-      { name: 'documents', dialect: 'mongo', url: 'mongodb://localhost', database: 'app' },
-    ];
-
-    for (const config of configs) {
-      const data = new Data(config);
-      for (let attempt = 0; attempt < 2; attempt += 1) {
-        await expect(data.open()).rejects.toMatchObject({ code: 'unsupported' });
-        expect(data.state).toBe('configured');
-        expect(() => data.native).toThrow(DataError);
-      }
-    }
-  });
-
   test('a failed open() leaves no session installed - a retry with a working opener succeeds', async () => {
     const restore = setOpenerForTesting('sqlite', async () => {
       throw new Error('connection refused');

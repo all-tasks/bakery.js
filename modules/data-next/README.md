@@ -1,13 +1,13 @@
 # Data module
 
 > **Status**: incremental implementation. This README describes only what is actually implemented
-> today. See `docs.local/V0911-data-next-inc6-implementation.md` for the current increment's
-> report; earlier reports cover what came before it.
+> today. See `docs.local/V0911-data-next-inc9.md` for the current increment's report; earlier
+> reports cover what came before it.
 
 `modules/data-next` gives an application a `Data` instance: one configured backend resource
-(SQLite and PostgreSQL today; MongoDB is declared but not yet implemented) with an explicit,
-awaitable `open()`/`close()` lifecycle, synchronous model declarations, and a managed-native +
-raw-driver escape hatch. Construction never performs I/O - only `open()` does.
+(SQLite, PostgreSQL, and MongoDB today) with an explicit, awaitable `open()`/`close()` lifecycle,
+synchronous model declarations, and a managed-native + raw-driver escape hatch. Construction never
+performs I/O - only `open()` does.
 
 ## Design goals
 
@@ -39,13 +39,64 @@ existing tables are rejected as `schema_drift` and are never migrated automatica
 uses ASCII-only case-insensitive matching; non-ASCII case folding is not promised. Portable rows are frozen,
 and `orderBy` places nulls first for ascending order and last for descending order.
 
+Run the PostgreSQL walkthrough directly (requires a reachable server - see the demo's own error
+message for a `docker run` command):
+
+```bash
+bun demos/18.data-next/postgres.js
+```
+
+## MongoDB
+
+Install the optional driver in the consuming application:
+
+```sh
+bun add mongodb
+```
+
+```js
+const data = new Data({
+  name: 'events',
+  dialect: 'mongo',
+  url: process.env.MONGO_URL,
+  database: 'app',
+});
+```
+
+`mongodb` is dynamically imported, so SQLite/PostgreSQL consumers do not need it. A missing driver
+makes `open()` fail with the installation command (`bun add mongodb`). MongoDB has no column/table
+catalog to verify a declaration against, so schema verification instead keeps a self-described
+snapshot of the last-accepted declaration in one metadata collection (`__data_next_schema`) per
+database, compared on every `prepare()`; declared indexes (including uniqueness) are additionally
+cross-checked against MongoDB's own live `listIndexes()` catalog, independent of that metadata -
+dropping or altering a real index without touching the metadata still fails verification. Neither
+path ever migrates or repairs existing data or indexes: an incompatible existing collection is
+rejected as `schema_drift`. The framework-owned `id` is a plain string stored as MongoDB's own
+`_id` (never exposed as an `ObjectId`), and `updateById()` uses a single atomic
+`findOneAndUpdate` - never a separate read followed by a write.
+
+This adapter pins the same three portable semantics the SQLite and PostgreSQL adapters do:
+
+- Portable `startsWith` uses ASCII-only case-insensitive matching; non-ASCII case folding is not
+  promised.
+- `orderBy` places nulls first for ascending order and last for descending order.
+- Portable rows are frozen.
+
+Run the MongoDB walkthrough directly (requires a reachable server - see the demo's own error
+message for a `docker run` command):
+
+```bash
+bun demos/18.data-next/mongo.js
+```
+
 ## Current status
 
 Available now:
 
 - `new Data(config)` - synchronous, zero I/O. `config` is `{ name, dialect: 'sqlite', file? }` for
-  SQLite (`file` defaults to `:memory:`), or the structurally-validated `postgres`/`mongo` shapes
-  (accepted at construction time; using them throws - see below).
+  SQLite (`file` defaults to `:memory:`), `{ name, dialect: 'postgres', url, options? }` for
+  PostgreSQL (see "PostgreSQL" above), or `{ name, dialect: 'mongo', url, database, options? }` for
+  MongoDB (see "MongoDB" above).
 - `await data.open()` - establishes the backend session.
 - `await data.close()` - idempotent, and terminal: a closed `Data` instance cannot be reopened.
   Always available, including while an `open()` call is still in flight.
@@ -115,8 +166,6 @@ matter which entry point ran it:
 
 Not implemented yet:
 
-- PostgreSQL and MongoDB sessions. Their config shapes validate, but `open()` throws
-  `DataError('unsupported')`.
 - Observability: `native` calls do not emit metadata-only observation events yet (see
   `internal/ports.ts`'s `Observer` placeholder) - this is deferred, broader Bakery lifecycle and
   observability work, not something this increment wires up.
@@ -159,9 +208,9 @@ index `2`) - every index must be an own property, or the field rejects with `inv
 **Nullable means "may be explicitly `null`," not "optional."** `'string?'` only widens what a
 present value may be; it never excuses omitting the field. `create()` rejects a missing nullable
 field with `invalid_data: missing required field "..."` exactly like a missing non-nullable one -
-write `field: null` to store an absent value. This is deliberate: every backend (SQLite, and the
-Postgres/Mongo adapters this contract targets) stores the same complete row shape, so a nullable
-field is never present-with-null on one backend and simply absent on another.
+write `field: null` to store an absent value. This is deliberate: every backend (SQLite,
+PostgreSQL, and MongoDB) stores the same complete row shape, so a nullable field is never
+present-with-null on one backend and simply absent on another.
 
 ```ts
 bakery.add(data.context());

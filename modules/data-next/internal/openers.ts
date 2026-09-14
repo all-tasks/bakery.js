@@ -6,10 +6,11 @@
 // Tests reach it with a relative import, the same way this file reaches `../adapters/sqlite/open.js`
 // - never through the public `#modules/data-next` import alias.
 
+import { openMongoSession } from '../adapters/mongo/open.js';
 import { openPostgresSession } from '../adapters/postgres/open.js';
 import { openSqliteSession } from '../adapters/sqlite/open.js';
 import { DataError } from '../errors.js';
-import type { DataConfig, PostgresConfig, SqliteConfig } from '../types.js';
+import type { DataConfig, MongoConfig, PostgresConfig, SqliteConfig } from '../types.js';
 import type { BackendSession } from './ports.js';
 
 type Opener = (config: DataConfig) => Promise<BackendSession>;
@@ -17,6 +18,7 @@ type Opener = (config: DataConfig) => Promise<BackendSession>;
 const openers = new Map<string, Opener>([
   ['sqlite', (config) => openSqliteSession(config as SqliteConfig)],
   ['postgres', (config) => openPostgresSession(config as PostgresConfig)],
+  ['mongo', (config) => openMongoSession(config as MongoConfig)],
 ]);
 
 function establishSession(config: DataConfig): Promise<BackendSession> {
