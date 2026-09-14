@@ -2,10 +2,10 @@
 // native MongoDB filter/sort/skip/limit calls. Two things fall out of MongoDB's own semantics for
 // free, unlike the SQL adapters:
 // - `{ field: { $in: [] } }` already matches zero documents, so `in` needs no `FALSE` special case
-//   (contrast adapters/postgres/sql.ts's `condition()`).
+//   (contrast the PostgreSQL adapter's own `condition()`).
 // - BSON's default sort order places `null` below every other portable scalar, so a plain ascending
 //   sort already puts nulls first and a descending sort already puts them last - no `NULLS FIRST/
-//   LAST` equivalent is needed (contrast adapters/postgres/sql.ts's `compileFind()`).
+//   LAST` equivalent is needed (contrast the PostgreSQL adapter's own `compileFind()`).
 
 import type {
   FieldMeta,

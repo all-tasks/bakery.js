@@ -17,6 +17,7 @@ async function run() {
   const users = data.model('users', { fields: { name: 'string' } });
   await data.open();
   try {
+    parentPort.postMessage({ kind: 'ready', name });
     if (Atomics.wait(gate, RELEASE, 0, 15_000) === 'timed-out') {
       throw new Error('mongo race release barrier timed out');
     }

@@ -78,6 +78,27 @@ function runDeclarationSchemaContract({ createData, createSchemaDriftCase, name,
       await data.open();
       await expectDataError(users.findMany(), 'schema_drift');
     });
+
+    // SQL's own NULL semantics: a UNIQUE constraint never treats two NULLs as duplicates of each
+    // other, so a nullable unique field permits any number of `null` rows - only real, equal,
+    // non-null values collide. Every backend must keep that semantic rather than a backend-native
+    // default (a plain MongoDB unique index, for instance, treats `null` as one more value that can
+    // only appear once).
+    test('never unique-constrains null on a nullable unique field, but still rejects real duplicates', async () => {
+      const data = createData();
+      const accounts = data.model('account', {
+        fields: { email: 'string?' },
+        indexes: [{ fields: ['email'], unique: true }],
+      });
+      await data.open();
+      const first = await accounts.create({ email: null });
+      const second = await accounts.create({ email: null });
+      expect(first.id).not.toBe(second.id);
+      expect(await accounts.findMany({ where: { email: null } })).toHaveLength(2);
+      await accounts.create({ email: 'ada@example.com' });
+      await expectDataError(accounts.create({ email: 'ada@example.com' }), 'unique_violation');
+      await data.close();
+    });
   });
 }
 

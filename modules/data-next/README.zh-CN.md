@@ -60,8 +60,11 @@ const data = new Data({
 安装命令（`bun add mongodb`）。MongoDB 没有列/表目录可用于校验声明，因此 schema 校验改为在每个 database 内
 保存一份自描述的元数据快照（集合 `__data_next_schema`），记录上一次被接受的声明，并在每次 `prepare()` 时比对；
 声明的索引（含唯一性）还会额外对照 MongoDB 自身的实时 `listIndexes()` 目录进行交叉校验，独立于该元数据——
-即使不改动元数据，单独 drop 或修改一个真实索引也会让校验失败。两条路径都绝不会迁移或修复已有的数据或索引：
-不兼容的已有集合会以 `schema_drift` 被拒绝。框架拥有的 `id` 是一个普通字符串，以 MongoDB 自身的 `_id` 存储
+只要元数据文档本身还在，即使不改动它，单独 drop 或修改一个真实索引也会让校验失败。两条路径都绝不会迁移或
+修复已有的数据或索引；代价在于无 schema 存储没有实时列目录：一旦元数据文档丢失或被手动删除，下一次
+`prepare()` 无法区分"从未 prepare 过"与"曾经 prepare 过但记录没了"，会在字段形状与索引两个维度上都静默
+重新定基线，而不是拒绝。请勿手动删除 `__data_next_schema` 文档。框架拥有的 `id` 是一个普通字符串，以
+MongoDB 自身的 `_id` 存储
 （绝不以 `ObjectId` 暴露）；`updateById()` 使用单次原子 `findOneAndUpdate`——绝不是先读后写。
 
 本适配器与 SQLite、PostgreSQL 适配器钉死同样三条可移植语义：

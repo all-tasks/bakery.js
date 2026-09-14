@@ -12,8 +12,13 @@
 // `ManagedMongoNative` (`mongo`): `collection()` is synchronous by contract (see
 // adapters/mongo/native.ts's header) - a lease-gated, necessarily async `withSession()` call
 // cannot honor that, so it re-checks the same synchronous `requireSession()` gate `Data#raw` uses
-// instead, on every call, rather than caching a handle. `command()` stays async and goes through
-// `withSession()` like the SQL facade's methods.
+// instead. That gate alone only protects the `collection()` call itself, though: the live driver
+// `Collection` it returns exposes many methods (`find`, `insertOne`, ...), and a caller that stores
+// that reference and calls a method on it later - after `close()` - would otherwise reach the raw
+// driver directly, no gate in between. `collection()` therefore wraps the raw handle in a `Proxy`
+// that re-checks `requireSession()` on every method call, not just the one that obtained the
+// handle - a cached reference is exactly as gated as a fresh `data.native.collection(name)` call
+// would be. `command()` stays async and goes through `withSession()` like the SQL facade's methods.
 
 import type { DataLifecycle } from './lifecycle.js';
 import { assertNativeParams, assertNativeSql } from './nativeArgs.js';
@@ -41,8 +46,8 @@ class ManagedSqlNative implements SqlNative {
   }
 
   /** Validates `sql`/`params` before acquiring a session lease, so a bad argument throws
-   *  synchronously - matching the adapter facade's own contract (see adapters/sqlite/native.ts) -
-   *  instead of becoming a rejected promise from inside `withSession()`'s async boundary. */
+   *  synchronously - matching the SQLite adapter's own native.ts contract - instead of becoming a
+   *  rejected promise from inside `withSession()`'s async boundary. */
   query(sql: string, params?: readonly unknown[]): Promise<readonly Record<string, unknown>[]> {
     assertNativeSql(sql);
     assertNativeParams(params);
@@ -73,11 +78,40 @@ class ManagedMongoNative implements MongoNative {
   }
 
   collection(name: string): unknown {
-    return asMongoNative(this.#lifecycle.requireSession()).collection(name);
+    const raw = asMongoNative(this.#lifecycle.requireSession()).collection(name);
+    return this.#gated(raw);
   }
 
   command(command: Readonly<Record<string, unknown>>): Promise<unknown> {
     return this.#lifecycle.withSession((session) => asMongoNative(session).command(command));
+  }
+
+  /** Wraps a live driver handle in a `Proxy` that re-checks `requireSession()` before forwarding
+   *  any method call to it, rather than only at the moment `collection()` produced the handle - see
+   *  this class's header. Methods run with `this` bound to the raw `target`, never the proxy, so a
+   *  driver method relying on its own private fields/internal slots still works exactly as it would
+   *  unwrapped. Non-function properties and non-object handles pass through untouched. A gate
+   *  failure is surfaced as a rejected promise, not a synchronous throw: every proxied method here
+   *  (`insertOne`, `findOne`, `findOneAndUpdate`, ...) is itself async, so a caller `await`s the
+   *  result - a synchronous throw at that point would escape as an unhandled exception instead of
+   *  the rejection the caller is already set up to catch. */
+  #gated(target: unknown): unknown {
+    if (typeof target !== 'object' || target === null) return target;
+    const lifecycle = this.#lifecycle;
+    return new Proxy(target, {
+      get(source, property, receiver) {
+        const value = Reflect.get(source, property, receiver);
+        if (typeof value !== 'function') return value;
+        return (...args: unknown[]) => {
+          try {
+            lifecycle.requireSession();
+          } catch (error) {
+            return Promise.reject(error);
+          }
+          return Reflect.apply(value, source, args);
+        };
+      },
+    });
   }
 }
 

@@ -1,9 +1,9 @@
 // Establishes a MongoDB session for one Data instance and composes its private ModelStore seam plus
 // the managed native facade - the same "open.ts only loads/configures the driver and composes
-// ports" contract adapters/postgres/open.ts documents. "mongodb" is an optional peer dependency
-// (see package.json): it is loaded with a dynamic `import()`, so a consumer who never configures a
-// `mongo` dialect Data instance never needs it installed, and a consumer who does gets a
-// `DataError('unsupported')` naming the missing package and the install command instead of a raw
+// ports" contract the PostgreSQL adapter's own open.ts follows. "mongodb" is an optional peer
+// dependency (see package.json): it is loaded with a dynamic `import()`, so a consumer who never
+// configures a `mongo` dialect Data instance never needs it installed, and a consumer who does gets
+// a `DataError('unsupported')` naming the missing package and the install command instead of a raw
 // module-resolution crash.
 
 import { DataError } from '../../errors.js';
@@ -13,6 +13,7 @@ import type {
   NormalizedModelDefinition,
 } from '../../internal/ports.js';
 import type { MongoConfig } from '../../types.js';
+import { mongoError } from './errors.js';
 import type { MongoDbLike } from './native.js';
 import { buildMongoNative } from './native.js';
 import { buildReadPort, type MongoCollectionLike } from './read.js';
@@ -69,8 +70,11 @@ async function loadDriver(): Promise<MongoDriverModule> {
 }
 
 /** Establishes a MongoDB connection and wraps it in a `BackendSession`. Connects and pings before
- *  returning, matching adapters/postgres/open.ts's `SELECT 1` probe, so a bad URL or unreachable
- *  server fails `open()` itself instead of surfacing on the first model command. */
+ *  returning, matching the PostgreSQL adapter's own `SELECT 1` probe, so a bad URL or unreachable
+ *  server fails `open()` itself instead of surfacing on the first model command. A connection
+ *  failure here is routed through `mongoError()` like every other adapter call site - an invalid
+ *  port or unreachable host must reject with a portable `DataError` (`not_connected`/`busy`), never
+ *  a raw driver `MongoServerSelectionError`. */
 async function openMongoSession(
   config: MongoConfig,
 ): Promise<Extract<BackendSession, { readonly kind: 'mongo' }>> {
@@ -81,7 +85,7 @@ async function openMongoSession(
     await client.db(config.database).command({ ping: 1 });
   } catch (error) {
     await client.close().catch(() => {});
-    throw error;
+    throw mongoError(error);
   }
   const db = client.db(config.database);
   return Object.freeze({

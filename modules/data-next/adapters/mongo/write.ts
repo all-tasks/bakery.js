@@ -2,8 +2,8 @@
 // design decisions): a single `findOneAndUpdate` with `{ _id, revision }` in the filter and `$inc`
 // in the update is one atomic server-side operation - MongoDB never runs the read and the write as
 // two separate steps a concurrent writer could interleave with, so there is no read-then-write
-// window to close here the way SQLite/PostgreSQL's transaction owners must (see
-// adapters/postgres/write.ts's header). A losing concurrent caller's filter simply matches zero
+// window to close here the way SQLite/PostgreSQL's transaction owners must (see the PostgreSQL
+// adapter's own write.ts header). A losing concurrent caller's filter simply matches zero
 // documents - not a driver error - which this function reports as `conflict` (or `not_found` when
 // no `expectedRevision` was given at all), exactly like the SQL adapters' row-count check.
 
@@ -54,7 +54,7 @@ function buildWritePort(
         for (const [name] of entries) {
           if (
             !Object.hasOwn(definition.fields, name) ||
-            SYSTEM_FIELD_NAMES.includes(name as never)
+            (SYSTEM_FIELD_NAMES as readonly string[]).includes(name)
           ) {
             throw new DataError('invalid_data', `invalid update field "${name}"`);
           }

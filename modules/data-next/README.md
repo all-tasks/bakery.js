@@ -69,9 +69,13 @@ catalog to verify a declaration against, so schema verification instead keeps a 
 snapshot of the last-accepted declaration in one metadata collection (`__data_next_schema`) per
 database, compared on every `prepare()`; declared indexes (including uniqueness) are additionally
 cross-checked against MongoDB's own live `listIndexes()` catalog, independent of that metadata -
-dropping or altering a real index without touching the metadata still fails verification. Neither
-path ever migrates or repairs existing data or indexes: an incompatible existing collection is
-rejected as `schema_drift`. The framework-owned `id` is a plain string stored as MongoDB's own
+dropping or altering a real index without touching the metadata still fails verification, as long
+as the metadata document itself is intact. Neither path ever migrates or repairs existing data or
+indexes; the trade-off is a schemaless store's lack of a live column catalog: if the metadata
+document is lost or deleted by hand, the next `prepare()` cannot tell "never prepared" from "record
+of a prior preparation is gone" and re-baselines silently on both dimensions (field shape and
+indexes) instead of rejecting. Do not delete `__data_next_schema` documents by hand. The
+framework-owned `id` is a plain string stored as MongoDB's own
 `_id` (never exposed as an `ObjectId`), and `updateById()` uses a single atomic
 `findOneAndUpdate` - never a separate read followed by a write.
 
