@@ -134,40 +134,6 @@ test('MongoDB schema verification rejects declared index field drift', async () 
   await drifted.close();
 });
 
-// A unique index on a nullable field is declared as a *partial* index (see schema.ts's
-// `partialFilterFor()`) so a nullable field never unique-constrains `null` itself, matching
-// sqlite/PostgreSQL. `indexProblems()`'s key/uniqueness comparison alone cannot tell that apart
-// from an ordinary full unique index with the same name and key - both report the same `key` and
-// `unique: true` - so this proves the `partialFilterExpression` comparison is what actually closes
-// that gap.
-test('MongoDB schema verification rejects a full unique index substituted for a declared nullable-unique index', async () => {
-  const data = createData();
-  const accounts = data.model('accounts', {
-    fields: { email: 'string?' },
-    indexes: [{ fields: ['email'], unique: true }],
-  });
-  await data.open();
-  await accounts.findMany();
-  const indexName = await declaredIndexName(data, 'accounts');
-  await data.native.collection('accounts').dropIndex(indexName);
-  await data.native
-    .collection('accounts')
-    .createIndex({ email: 1 }, { name: indexName, unique: true });
-  const database = [...databases][0];
-  await data.close();
-
-  const drifted = new Data({ name: 'drift', dialect: 'mongo', url, database });
-  const driftedAccounts = drifted.model('accounts', {
-    fields: { email: 'string?' },
-    indexes: [{ fields: ['email'], unique: true }],
-  });
-  await drifted.open();
-  await expect(driftedAccounts.findMany()).rejects.toMatchObject({ code: 'schema_drift' });
-  const indexes = await drifted.native.collection('accounts').listIndexes().toArray();
-  expect(indexes.find((index) => index.name === indexName).partialFilterExpression).toBeUndefined();
-  await drifted.close();
-});
-
 // B-4/R-4: the first `prepare()` attempt against a collection that already has data conflicting
 // with the declared unique index must not leave metadata claiming a shape the indexes never
 // achieved - schema.ts's `establishSchema()` creates indexes before writing metadata specifically
@@ -480,6 +446,34 @@ test('MongoDB cached native collection() handle stays gated after close()', asyn
     }),
   ).rejects.toMatchObject({ code: 'not_connected' });
   await expect(cachedCollection.findOne({ _id: 'cached-before-close' })).rejects.toMatchObject({
+    code: 'not_connected',
+  });
+});
+
+// B-6/R-6 follow-up: `find()`/`listIndexes()` hand back a cursor *synchronously* - iteration is
+// what actually touches the network. A gate check that unconditionally turns every call into a
+// rejected `Promise` (the naive fix) changes that return shape: `find({})` becomes a `Promise`, and
+// `.toArray()` on it throws a raw, synchronous `TypeError` ("toArray is not a function") instead of
+// ever producing the gate's own `DataError` - defeating the gate for exactly the methods this test
+// covers. This proves both that the cursor itself is still handed back synchronously and that every
+// way of driving it to a result after `close()` - direct, chained, or via a second cached handle -
+// still ends in a `DataError('not_connected')`, never a raw error.
+test('MongoDB cached native collection() cursor methods stay gated and chainable after close()', async () => {
+  const data = createData();
+  const users = data.model('users', { fields: { name: 'string' } });
+  await data.open();
+  await users.findMany();
+  const cachedCollection = data.native.collection('users');
+  const cachedForIndexes = data.native.collection('users');
+  await data.close();
+
+  const cursor = cachedCollection.find({});
+  expect(cursor).not.toBeInstanceOf(Promise);
+  await expect(cursor.toArray()).rejects.toMatchObject({ code: 'not_connected' });
+  await expect(
+    cachedCollection.find({}).sort({ name: 1 }).limit(1).toArray(),
+  ).rejects.toMatchObject({ code: 'not_connected' });
+  await expect(cachedForIndexes.listIndexes().toArray()).rejects.toMatchObject({
     code: 'not_connected',
   });
 });

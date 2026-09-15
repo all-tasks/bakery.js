@@ -19,6 +19,18 @@
 // that re-checks `requireSession()` on every method call, not just the one that obtained the
 // handle - a cached reference is exactly as gated as a fresh `data.native.collection(name)` call
 // would be. `command()` stays async and goes through `withSession()` like the SQL facade's methods.
+//
+// Not every gated method is async, though: `find()`/`aggregate()`/`listIndexes()` return a cursor
+// *synchronously* - the query only runs once the cursor is iterated (`toArray()`, `next()`, ...).
+// A gate failure can only surface once that terminal call actually happens, not at the sync
+// cursor-factory call itself - returning a rejected `Promise` from `find()` would silently change
+// its return shape (a `Promise` has no `.toArray()`, so `find({}).toArray()` would throw a raw
+// `TypeError` before the gate's own `DataError` is ever seen). `#gated()` therefore always runs the
+// real method first (confirmed empirically never to throw synchronously here, closed session or
+// not) and only inspects its result: a non-thenable result (a cursor) is recursively gated so
+// chaining keeps working (`find(...).sort(...)`), and a thenable result is where a closed gate
+// actually substitutes the lifecycle's own `DataError` for whatever the driver settled with - the
+// one point where surfacing the gate's rejection cannot change the call's return shape.
 
 import type { DataLifecycle } from './lifecycle.js';
 import { assertNativeParams, assertNativeSql } from './nativeArgs.js';
@@ -29,6 +41,14 @@ function asSqlNative(session: BackendSession): SqlNative {
     throw new Error('internal error: SQL native facade received a mongo session');
   }
   return session.native;
+}
+
+function isThenable(value: unknown): value is PromiseLike<unknown> {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    typeof (value as { then?: unknown }).then === 'function'
+  );
 }
 
 function asMongoNative(session: BackendSession): MongoNative {
@@ -86,29 +106,44 @@ class ManagedMongoNative implements MongoNative {
     return this.#lifecycle.withSession((session) => asMongoNative(session).command(command));
   }
 
-  /** Wraps a live driver handle in a `Proxy` that re-checks `requireSession()` before forwarding
-   *  any method call to it, rather than only at the moment `collection()` produced the handle - see
-   *  this class's header. Methods run with `this` bound to the raw `target`, never the proxy, so a
-   *  driver method relying on its own private fields/internal slots still works exactly as it would
-   *  unwrapped. Non-function properties and non-object handles pass through untouched. A gate
-   *  failure is surfaced as a rejected promise, not a synchronous throw: every proxied method here
-   *  (`insertOne`, `findOne`, `findOneAndUpdate`, ...) is itself async, so a caller `await`s the
-   *  result - a synchronous throw at that point would escape as an unhandled exception instead of
-   *  the rejection the caller is already set up to catch. */
+  /** Wraps a live driver handle in a `Proxy` that re-checks `requireSession()` on every method
+   *  call, rather than only at the moment `collection()` produced the handle - see this class's
+   *  header. Methods run with `this` bound to the raw `target`, never the proxy, so a driver method
+   *  relying on its own private fields/internal slots still works exactly as it would unwrapped.
+   *  Non-function properties and non-object handles pass through untouched.
+   *
+   *  The real method always runs first, gate or no gate: a cursor-factory call (`find()`,
+   *  `aggregate()`, `listIndexes()`) never touches the network - it is inert until iterated - and
+   *  the driver confirmed empirically to never throw synchronously from any of these methods even
+   *  on an already-closed client, only reject once a terminal call (`toArray()`, `next()`, ...)
+   *  actually runs. That result tells us, after the fact, whether this call was sync (a non-thenable
+   *  object - a cursor - is recursively gated so a handle obtained before `close()` stays exactly as
+   *  gated afterward as a fresh call would be) or async (thenable): only a thenable result is a
+   *  point where a gate failure can actually surface without changing the driver's own return shape,
+   *  so only there does `requireSession()` get checked, discarding the real (possibly raw,
+   *  un-normalized) settlement in favor of the lifecycle's own `DataError` - the real promise is
+   *  still given a no-op handler so a discarded rejection never becomes unhandled. */
   #gated(target: unknown): unknown {
     if (typeof target !== 'object' || target === null) return target;
     const lifecycle = this.#lifecycle;
+    const gate = this;
     return new Proxy(target, {
       get(source, property, receiver) {
         const value = Reflect.get(source, property, receiver);
         if (typeof value !== 'function') return value;
         return (...args: unknown[]) => {
+          const result: unknown = Reflect.apply(value, source, args);
+          if (!isThenable(result)) return gate.#gated(result);
           try {
             lifecycle.requireSession();
           } catch (error) {
+            result.then(
+              () => {},
+              () => {},
+            );
             return Promise.reject(error);
           }
-          return Reflect.apply(value, source, args);
+          return result;
         };
       },
     });

@@ -107,6 +107,79 @@ async function createSchemaDriftCase() {
   };
 }
 
+// F-1 (docs.local/R0911-data-next-inc9-fix2-codex-review.md, BLOCKER 1): BSON is a strictly larger
+// value space than the portable contract - it can natively hold a non-finite `number` no SQL
+// `double precision`/`REAL` decode path here is known to reject the same way (see
+// sqlite-contract.test.js's own `createNonPortableValueCase` for the one other backend that shares
+// this exact scenario; PostgreSQL's decode does not yet validate numeric finiteness at all - a
+// pre-existing gap out of this task's approved scope, so its runner omits this hook entirely).
+async function createNonPortableValueCase() {
+  const data = createData();
+  const probe = data.model('probe', { fields: { score: 'number?' } });
+  await data.open();
+  const row = await probe.create({ score: null });
+  await data.native
+    .collection('probe')
+    .updateOne({ _id: row.id }, { $set: { score: Number.POSITIVE_INFINITY } });
+  return { data, read: () => probe.findById(row.id) };
+}
+
+// F-2 (same review, BLOCKER 2): the coordinator's ruling direction - a *declared, non-nullable*
+// unique index (a full index, no partial predicate expected) quietly substituted for an otherwise
+// identical partial index - as opposed to the reverse direction the prior increment's adapter test
+// actually covered (see this task's report for why that test was removed as a now-redundant,
+// wrong-direction duplicate).
+async function createIndexSubstituteDriftCase() {
+  const key = crypto.randomUUID();
+  const initial = createData({ key });
+  const initialAccounts = initial.model('account', {
+    fields: { email: 'string' },
+    indexes: [{ fields: ['email'], unique: true }],
+  });
+  await initial.open();
+  await initialAccounts.findMany();
+  const collection = initial.native.collection('account');
+  const indexes = await collection.listIndexes().toArray();
+  const declared = indexes.find((index) => index.name !== '_id_');
+  await collection.dropIndex(declared.name);
+  await collection.createIndex(
+    { email: 1 },
+    { name: declared.name, partialFilterExpression: { email: { $type: 'string' } }, unique: true },
+  );
+  await initial.close();
+  return {
+    data: createData({ key }),
+    declareModel(data) {
+      return data.model('account', {
+        fields: { email: 'string' },
+        indexes: [{ fields: ['email'], unique: true }],
+      });
+    },
+  };
+}
+
+// F-3 (same review, BLOCKER 3): no SQL adapter can reproduce this precondition at all (see
+// declaration-schema.js's own comment on this hook), so only this runner supplies it.
+async function createRecoverableFirstPrepareCase() {
+  const data = createData();
+  await data.open();
+  await data.native.collection('account').insertMany([
+    { _id: 'dup-a', email: 'dup@example.com' },
+    { _id: 'dup-b', email: 'dup@example.com' },
+  ]);
+  const accounts = data.model('account', {
+    fields: { email: 'string' },
+    indexes: [{ fields: ['email'], unique: true }],
+  });
+  return {
+    data,
+    prepare: () => accounts.findMany(),
+    async recover() {
+      await data.native.collection('account').deleteMany({});
+    },
+  };
+}
+
 async function runContextStep(step, inspect) {
   const context = createContext(new Request('http://contract.test/'));
   await runSteps([step, inspect], context);
@@ -124,7 +197,10 @@ afterEach(async () => {
 runContractSuite({
   cleanup: async () => {},
   createData,
+  createIndexSubstituteDriftCase,
+  createNonPortableValueCase,
   createOpenFailureCase,
+  createRecoverableFirstPrepareCase,
   createSchemaDriftCase,
   name: 'mongo',
   runContextStep,

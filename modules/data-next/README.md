@@ -69,15 +69,29 @@ catalog to verify a declaration against, so schema verification instead keeps a 
 snapshot of the last-accepted declaration in one metadata collection (`__data_next_schema`) per
 database, compared on every `prepare()`; declared indexes (including uniqueness) are additionally
 cross-checked against MongoDB's own live `listIndexes()` catalog, independent of that metadata -
-dropping or altering a real index without touching the metadata still fails verification, as long
-as the metadata document itself is intact. Neither path ever migrates or repairs existing data or
-indexes; the trade-off is a schemaless store's lack of a live column catalog: if the metadata
-document is lost or deleted by hand, the next `prepare()` cannot tell "never prepared" from "record
-of a prior preparation is gone" and re-baselines silently on both dimensions (field shape and
-indexes) instead of rejecting. Do not delete `__data_next_schema` documents by hand. The
-framework-owned `id` is a plain string stored as MongoDB's own
-`_id` (never exposed as an `ObjectId`), and `updateById()` uses a single atomic
-`findOneAndUpdate` - never a separate read followed by a write.
+dropping or altering a real index without touching the metadata still fails verification as
+`schema_drift`. As long as that metadata document survives, neither check ever migrates or repairs
+anything itself - a mismatch is reported, not fixed. That protection has exactly one hole, and it is
+not a repair path: MongoDB has no live column catalog, so if the metadata document is ever lost or
+deleted by hand, the next `prepare()` cannot tell "never prepared" from "record of a prior
+preparation is gone", treats it as first use, and silently accepts the new declaration as the fresh
+baseline - (re-)creating any index the declaration calls for, including one that was actually
+dropped as real drift. Losing metadata therefore *does* make a dropped index reappear, but only as a
+side effect of forgetting drift ever existed, not as an intentional guarantee. Do not delete
+`__data_next_schema` documents by hand. The framework-owned `id` is a plain string stored as
+MongoDB's own `_id` (never exposed as an `ObjectId`), and `updateById()` uses a single atomic
+`findOneAndUpdate` - never a separate read followed by a write. That atomicity is proven under
+genuine two-connection dispatch, not two `Promise`s racing on one event loop - but unlike the
+SQLite/PostgreSQL adapters' own race tests, this adapter does not claim server-side physical overlap
+(an observable lock-wait window): a standalone MongoDB instance has no replica set, so
+`session.startTransaction()` - the only way to manufacture such a window artificially - is
+unavailable, and a single atomic `findOneAndUpdate` leaves no read-then-write window to hold open in
+the first place. What this adapter's own race test proves is narrower, and still real: under two
+independent connections dispatched concurrently, the atomic CAS's *sequential outcome* is correct
+(one write wins, the other sees `conflict`, the loser's data is left untouched) - not physical
+overlap itself. Physical overlap evidence for this feature comes from the SQLite/PostgreSQL
+adapters (see `tests/modules/data-next/mongo-adapter.test.js` for the full argument and its negative
+control).
 
 This adapter pins the same three portable semantics the SQLite and PostgreSQL adapters do:
 

@@ -30,7 +30,10 @@ function buildWritePort(database: Queryable, definition: NormalizedModelDefiniti
       try {
         const entries = Object.entries(command.changes);
         for (const [name] of entries) {
-          if (!Object.hasOwn(definition.fields, name) || SYSTEM_FIELD_NAMES.includes(name as never))
+          if (
+            !Object.hasOwn(definition.fields, name) ||
+            (SYSTEM_FIELD_NAMES as readonly string[]).includes(name)
+          )
             throw new DataError('invalid_data', `invalid update field "${name}"`);
         }
         const values = entries.map(([name, value]) => encodeValue(definition.fields[name], value));

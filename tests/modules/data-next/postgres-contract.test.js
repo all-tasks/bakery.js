@@ -28,7 +28,16 @@ function createData({ key } = {}) {
   };
 }
 async function ensureSchema(name) {
-  await admin(`CREATE SCHEMA IF NOT EXISTS "${name}"`);
+  // `CREATE SCHEMA IF NOT EXISTS` is not itself race-safe under concurrent sessions (the existence
+  // check and the creation are not atomic across connections): two `open()` calls sharing the same
+  // `key` (the concurrent-first-prepare contract case) can both see "schema absent" and both attempt
+  // creation, and the loser's own `CREATE SCHEMA` still fails with `23505` on `pg_namespace`'s
+  // unique index the instant the winner's commits - the same class of catalog race
+  // `adapters/postgres/schema.ts`'s `ensure()` now tolerates for the table itself (see its own
+  // comment). A concurrent-creation conflict here just means the schema this call wanted now exists.
+  await admin(`CREATE SCHEMA IF NOT EXISTS "${name}"`).catch((error) => {
+    if (error?.code !== 'unique_violation') throw error;
+  });
 }
 function wrappedCreate(options) {
   const item = createData(options);
