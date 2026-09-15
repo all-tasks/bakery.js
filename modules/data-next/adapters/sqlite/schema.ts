@@ -30,6 +30,7 @@ interface IndexValidation {
   readonly problems: readonly string[];
   readonly matched: ReadonlySet<string>;
 }
+const METADATA_TABLE = '__data_next_schema';
 
 function sqlType(field: FieldMeta): string {
   if (field.isArray || field.base === 'json' || field.base === 'string') return 'TEXT';
@@ -82,6 +83,25 @@ function createIndexes(database: Database, definition: NormalizedModelDefinition
       `CREATE ${unique ? 'UNIQUE ' : ''}INDEX ${quoteIdentifier(indexName(definition, index.fields, unique))} ON ${quoteIdentifier(definition.storage)} (${index.fields.map(quoteIdentifier).join(', ')})`,
     );
   }
+}
+function createMetadataTable(database: Database): void {
+  database.run(
+    `CREATE TABLE IF NOT EXISTS ${quoteIdentifier(METADATA_TABLE)} (storage TEXT PRIMARY KEY NOT NULL)`,
+  );
+}
+function hasMetadata(database: Database, definition: NormalizedModelDefinition): boolean {
+  return (
+    database
+      .query<{ readonly storage: string }, [string]>(
+        `SELECT storage FROM ${quoteIdentifier(METADATA_TABLE)} WHERE storage = ?`,
+      )
+      .get(definition.storage) !== null
+  );
+}
+function recordMetadata(database: Database, definition: NormalizedModelDefinition): void {
+  database.run(`INSERT INTO ${quoteIdentifier(METADATA_TABLE)} (storage) VALUES (?)`, [
+    definition.storage,
+  ]);
 }
 function validateColumns(database: Database, definition: NormalizedModelDefinition): string[] {
   const actual = new Map(
@@ -151,6 +171,8 @@ function createSchema(
   transactions.savepoint('data_next_schema', () => {
     database.run(tableSql(definition));
     createIndexes(database, definition);
+    createMetadataTable(database);
+    recordMetadata(database, definition);
   });
 }
 async function ensure(
@@ -166,6 +188,18 @@ async function ensure(
       .get('table', definition.storage);
     if (!present) {
       createSchema(database, definition, transactions);
+      return { ok: true, warnings: [] };
+    }
+    createMetadataTable(database);
+    if (!hasMetadata(database, definition)) {
+      const columnProblems = validateColumns(database, definition);
+      if (columnProblems.length) {
+        throw new DataError('schema_drift', `SQLite schema drift: ${columnProblems.join('; ')}`);
+      }
+      transactions.savepoint('data_next_schema', () => {
+        createIndexes(database, definition);
+        recordMetadata(database, definition);
+      });
       return { ok: true, warnings: [] };
     }
     const indexes = validateIndexes(database, definition);

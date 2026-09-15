@@ -130,6 +130,27 @@ async function createIndexSubstituteDriftCase() {
     },
   };
 }
+async function createRecoverableFirstPrepareCase() {
+  const data = wrappedCreate();
+  await data.open();
+  await data.native.run(`CREATE TABLE "account" (
+    "id" text PRIMARY KEY NOT NULL, "revision" double precision NOT NULL,
+    "createdAt" double precision NOT NULL, "updatedAt" double precision NOT NULL,
+    "email" text NOT NULL
+  )`);
+  await data.native.run(
+    "INSERT INTO \"account\" VALUES ('dup-a', 1, 1, 1, 'dup@example.com'), ('dup-b', 1, 1, 1, 'dup@example.com')",
+  );
+  const accounts = data.model('account', {
+    fields: { email: 'string' },
+    indexes: [{ fields: ['email'], unique: true }],
+  });
+  return {
+    data,
+    prepare: () => accounts.findMany(),
+    recover: () => data.native.run('DELETE FROM "account"'),
+  };
+}
 afterEach(async () => {
   for (const name of schemas) await admin(`DROP SCHEMA IF EXISTS "${name}" CASCADE`);
   schemas.clear();
@@ -149,9 +170,8 @@ runContractSuite({
 });
 runNativeValuesContract({ createNonPortableValueCase, name: 'postgres' });
 runIndexSubstitutionContract({ createIndexSubstituteDriftCase, name: 'postgres' });
-// PostgreSQL's `ensure()` only ever creates a brand-new table's unique index in the same statement
-// that creates the table itself (see adapters/postgres/schema.ts's `createTableAndIndexes`) - there
-// is no window to seed conflicting rows into a table that does not exist yet, so this runner cannot
-// construct the "pre-existing data collides with the first prepare's own index" precondition and
-// omits the optional recoverable-first-prepare hook (see task brief concerns, not a capability skip).
-runFirstPrepareContract({ createData: wrappedCreate, name: 'postgres' });
+runFirstPrepareContract({
+  createData: wrappedCreate,
+  createRecoverableFirstPrepareCase,
+  name: 'postgres',
+});

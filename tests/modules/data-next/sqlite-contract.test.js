@@ -87,6 +87,26 @@ async function createIndexSubstituteDriftCase() {
     },
   };
 }
+async function createRecoverableFirstPrepareCase() {
+  const data = store.createData();
+  await data.open();
+  await data.native.run(`CREATE TABLE "account" (
+    "id" TEXT PRIMARY KEY NOT NULL, "revision" REAL NOT NULL, "createdAt" REAL NOT NULL,
+    "updatedAt" REAL NOT NULL, "email" TEXT NOT NULL
+  )`);
+  await data.native.run(
+    "INSERT INTO \"account\" VALUES ('dup-a', 1, 1, 1, 'dup@example.com'), ('dup-b', 1, 1, 1, 'dup@example.com')",
+  );
+  const accounts = data.model('account', {
+    fields: { email: 'string' },
+    indexes: [{ fields: ['email'], unique: true }],
+  });
+  return {
+    data,
+    prepare: () => accounts.findMany(),
+    recover: () => data.native.run('DELETE FROM "account"'),
+  };
+}
 
 async function runContextStep(step, inspect) {
   const context = createContext(new Request('http://contract.test/'));
@@ -107,9 +127,8 @@ runContractSuite({
 });
 runNativeValuesContract({ createNonPortableValueCase, name: 'sqlite' });
 runIndexSubstitutionContract({ createIndexSubstituteDriftCase, name: 'sqlite' });
-// SQLite's `ensure()` only ever creates a brand-new table's unique index in the same statement that
-// creates the table itself (see adapters/sqlite/schema.ts's `createSchema`) - there is no window to
-// seed conflicting rows into a table that does not exist yet, so this runner cannot construct the
-// "pre-existing data collides with the first prepare's own index" precondition and omits the
-// optional recoverable-first-prepare hook (see task brief concerns, not a capability skip).
-runFirstPrepareContract({ createData: store.createData, name: 'sqlite' });
+runFirstPrepareContract({
+  createData: store.createData,
+  createRecoverableFirstPrepareCase,
+  name: 'sqlite',
+});

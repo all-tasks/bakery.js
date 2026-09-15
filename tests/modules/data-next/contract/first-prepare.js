@@ -4,13 +4,9 @@ import { declareUsers, expectDataError } from './support.js';
 
 /**
  * Runs the two shared "first `prepare()`" contract cases. `createData` is the same base hook every
- * runner already supplies to `runContractSuite`. `createRecoverableFirstPrepareCase` is optional:
- * a backend whose adapter genuinely cannot produce "pre-existing data collides with the unique
- * index the first `prepare()` is about to create" (a SQL adapter's `ensure()` only ever creates a
- * brand-new table's index in the same statement that creates the table itself - there is no window
- * to seed conflicting rows in between without changing that adapter's own behavior, which is out of
- * this task's scope) omits the hook, and the case is not registered for that backend rather than
- * asserting nothing.
+ * runner already supplies to `runContractSuite`. Every runner must supply
+ * `createRecoverableFirstPrepareCase`: an incomplete first preparation is portable and must not
+ * become indistinguishable from a verified, established schema.
  */
 function runFirstPrepareContract({ createData, createRecoverableFirstPrepareCase, name }) {
   describe(`${name} first schema preparation contract`, () => {
@@ -42,20 +38,18 @@ function runFirstPrepareContract({ createData, createRecoverableFirstPrepareCase
       expect(secondResult).toEqual([]);
     });
 
-    if (createRecoverableFirstPrepareCase) {
-      // R-4/B-4 (task brief §1 F-3): a first `prepare()` that fails because pre-existing data
-      // collides with the newly declared unique index must not leave a half-established schema
-      // behind - once the obstruction is cleared, the identical declaration must be able to
-      // succeed, not be permanently wedged into `schema_drift` by leftover metadata from the
-      // failed attempt.
-      test('recovers from a failed first schema preparation instead of leaving a permanent half-state', async () => {
-        const { data, prepare, recover } = await createRecoverableFirstPrepareCase();
-        instances.add(data);
-        await expectDataError(prepare(), 'unique_violation');
-        await recover();
-        await expect(prepare()).resolves.toEqual([]);
-      });
-    }
+    // R-4/B-4 (task brief §1 F-3): a first `prepare()` that fails because pre-existing data
+    // collides with the newly declared unique index must not leave a half-established schema
+    // behind - once the obstruction is cleared, the identical declaration must be able to
+    // succeed, not be permanently wedged into `schema_drift` by leftover metadata from the
+    // failed attempt.
+    test('recovers from a failed first schema preparation instead of leaving a permanent half-state', async () => {
+      const { data, prepare, recover } = await createRecoverableFirstPrepareCase();
+      instances.add(data);
+      await expectDataError(prepare(), 'unique_violation');
+      await recover();
+      await expect(prepare()).resolves.toEqual([]);
+    });
   });
 }
 

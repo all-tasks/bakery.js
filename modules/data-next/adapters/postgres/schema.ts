@@ -84,6 +84,7 @@ async function indexProblems(
 const CONCURRENT_CREATE_TABLE_CODE = '23505';
 const INDEX_APPEAR_RETRIES = 20;
 const INDEX_APPEAR_DELAY_MS = 15;
+const METADATA_TABLE = '__data_next_schema';
 
 function isConcurrentCreateConflict(error: unknown): boolean {
   return (
@@ -97,7 +98,7 @@ function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function createTableAndIndexes(
+async function createTable(
   database: Queryable,
   definition: NormalizedModelDefinition,
 ): Promise<void> {
@@ -108,22 +109,61 @@ async function createTableAndIndexes(
   await database.query(
     `CREATE TABLE ${quoteIdentifier(definition.storage)} (${columns.join(', ')})`,
   );
-  for (const index of definition.indexes)
-    await database.query(
-      `CREATE ${index.unique ? 'UNIQUE ' : ''}INDEX ${quoteIdentifier(indexName(definition, index.fields, index.unique === true))} ON ${quoteIdentifier(definition.storage)} (${index.fields.map(quoteIdentifier).join(', ')})`,
-    );
 }
-
-async function verifyAgainstCatalog(
+async function createMetadataTable(database: Queryable): Promise<void> {
+  try {
+    await database.query(
+      `CREATE TABLE IF NOT EXISTS ${quoteIdentifier(METADATA_TABLE)} (storage text PRIMARY KEY NOT NULL)`,
+    );
+  } catch (error) {
+    if (!isConcurrentCreateConflict(error)) throw error;
+    const present = await database.query(
+      'SELECT 1 FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = $1',
+      [METADATA_TABLE],
+    );
+    if (!present.rows.length) throw error;
+  }
+}
+async function hasMetadata(
   database: Queryable,
   definition: NormalizedModelDefinition,
-  indexRetries: number,
-): Promise<SchemaReport> {
+): Promise<boolean> {
+  const metadata = await database.query(
+    `SELECT storage FROM ${quoteIdentifier(METADATA_TABLE)} WHERE storage = $1`,
+    [definition.storage],
+  );
+  return metadata.rows.length > 0;
+}
+async function recordMetadata(
+  database: Queryable,
+  definition: NormalizedModelDefinition,
+): Promise<void> {
+  try {
+    await database.query(`INSERT INTO ${quoteIdentifier(METADATA_TABLE)} (storage) VALUES ($1)`, [
+      definition.storage,
+    ]);
+  } catch (error) {
+    if (!isConcurrentCreateConflict(error)) throw error;
+  }
+}
+async function createIndexes(
+  database: Queryable,
+  definition: NormalizedModelDefinition,
+): Promise<void> {
+  for (const index of definition.indexes)
+    await database.query(
+      `CREATE ${index.unique ? 'UNIQUE ' : ''}INDEX IF NOT EXISTS ${quoteIdentifier(indexName(definition, index.fields, index.unique === true))} ON ${quoteIdentifier(definition.storage)} (${index.fields.map(quoteIdentifier).join(', ')})`,
+    );
+}
+async function columnProblems(
+  database: Queryable,
+  definition: NormalizedModelDefinition,
+): Promise<string[]> {
   const columns = await database.query(
     'SELECT column_name, data_type, udt_name, is_nullable FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = $1',
     [definition.storage],
   );
-  const columnProblems = Object.values(definition.fields).flatMap((field) => {
+  return Object.values(definition.fields).flatMap((field) => {
     const column = columns.rows.find((item) => item.column_name === field.name);
     const type = field.isArray
       ? column?.udt_name === '_text'
@@ -132,6 +172,14 @@ async function verifyAgainstCatalog(
       ? [`incompatible column "${field.name}"`]
       : [];
   });
+}
+
+async function verifyAgainstCatalog(
+  database: Queryable,
+  definition: NormalizedModelDefinition,
+  indexRetries: number,
+): Promise<SchemaReport> {
+  const columns = await columnProblems(database, definition);
   let remaining = indexRetries;
   let indexIssues = await indexProblems(database, definition);
   while (indexIssues.length > 0 && remaining > 0) {
@@ -139,7 +187,7 @@ async function verifyAgainstCatalog(
     remaining -= 1;
     indexIssues = await indexProblems(database, definition);
   }
-  const problems = [...columnProblems, ...indexIssues];
+  const problems = [...columns, ...indexIssues];
   if (problems.length)
     throw new DataError('schema_drift', `PostgreSQL schema drift: ${problems.join('; ')}`);
   return { ok: true, warnings: [] };
@@ -150,20 +198,27 @@ async function ensure(
   definition: NormalizedModelDefinition,
 ): Promise<SchemaReport> {
   try {
+    await createMetadataTable(database);
+    const metadataPresent = await hasMetadata(database, definition);
     const present = await database.query(
       'SELECT 1 FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = $1',
       [definition.storage],
     );
-    if (!present.rows.length) {
+    if (!metadataPresent && !present.rows.length) {
       try {
-        await createTableAndIndexes(database, definition);
-        return { ok: true, warnings: [] };
+        await createTable(database, definition);
       } catch (error) {
         if (!isConcurrentCreateConflict(error)) throw error;
-        return await verifyAgainstCatalog(database, definition, INDEX_APPEAR_RETRIES);
       }
     }
-    return await verifyAgainstCatalog(database, definition, 0);
+    if (metadataPresent) return await verifyAgainstCatalog(database, definition, 0);
+    const columns = await columnProblems(database, definition);
+    if (columns.length)
+      throw new DataError('schema_drift', `PostgreSQL schema drift: ${columns.join('; ')}`);
+    await createIndexes(database, definition);
+    await verifyAgainstCatalog(database, definition, INDEX_APPEAR_RETRIES);
+    await recordMetadata(database, definition);
+    return { ok: true, warnings: [] };
   } catch (error) {
     throw postgresError(error);
   }
