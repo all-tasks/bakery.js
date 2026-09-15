@@ -76,6 +76,18 @@ function hasExpectedColumns(
     )
   );
 }
+function hasSameFields(database: Database, index: IndexInfo, fields: readonly string[]): boolean {
+  const columns = database
+    .query<{ readonly seqno: number; readonly name: string }, []>(
+      `PRAGMA index_info(${quoteIdentifier(index.name)})`,
+    )
+    .all()
+    .sort((left, right) => left.seqno - right.seqno);
+  return (
+    columns.length === fields.length &&
+    columns.every((column, position) => column.name === fields[position])
+  );
+}
 function createIndexes(database: Database, definition: NormalizedModelDefinition): void {
   for (const index of definition.indexes) {
     const unique = index.unique === true;
@@ -195,6 +207,23 @@ async function ensure(
       const columnProblems = validateColumns(database, definition);
       if (columnProblems.length) {
         throw new DataError('schema_drift', `SQLite schema drift: ${columnProblems.join('; ')}`);
+      }
+      const indexes = validateIndexes(database, definition);
+      if (!indexes.problems.length) {
+        recordMetadata(database, definition);
+        return { ok: true, warnings: [] };
+      }
+      if (
+        definition.indexes.some((expected) =>
+          catalog(database, definition.storage).some(
+            (index) =>
+              index.origin !== 'pk' &&
+              index.unique === Number(expected.unique === true) &&
+              hasSameFields(database, index, expected.fields),
+          ),
+        )
+      ) {
+        throw new DataError('schema_drift', 'SQLite schema drift: incompatible declared index');
       }
       transactions.savepoint('data_next_schema', () => {
         createIndexes(database, definition);
