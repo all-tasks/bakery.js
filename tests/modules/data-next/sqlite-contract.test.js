@@ -3,6 +3,9 @@ import { rmSync, writeFileSync } from 'node:fs';
 import { createContext } from '#lib/context';
 import { runSteps } from '#lib/steps';
 import Data from '../../../modules/data-next/index.js';
+import { runFirstPrepareContract } from './contract/first-prepare.js';
+import { runIndexSubstitutionContract } from './contract/index-substitution.js';
+import { runNativeValuesContract } from './contract/native-values.js';
 import { runContractSuite } from './contract/suite.js';
 import { createStore } from './sqlite-store.fixture.js';
 
@@ -97,10 +100,16 @@ afterEach(() => {
 runContractSuite({
   cleanup: async () => {},
   createData: store.createData,
-  createIndexSubstituteDriftCase,
-  createNonPortableValueCase,
   createOpenFailureCase,
   createSchemaDriftCase,
   name: 'sqlite',
   runContextStep,
 });
+runNativeValuesContract({ createNonPortableValueCase, name: 'sqlite' });
+runIndexSubstitutionContract({ createIndexSubstituteDriftCase, name: 'sqlite' });
+// SQLite's `ensure()` only ever creates a brand-new table's unique index in the same statement that
+// creates the table itself (see adapters/sqlite/schema.ts's `createSchema`) - there is no window to
+// seed conflicting rows into a table that does not exist yet, so this runner cannot construct the
+// "pre-existing data collides with the first prepare's own index" precondition and omits the
+// optional recoverable-first-prepare hook (see task brief concerns, not a capability skip).
+runFirstPrepareContract({ createData: store.createData, name: 'sqlite' });

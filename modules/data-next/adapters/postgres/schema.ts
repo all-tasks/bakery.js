@@ -34,6 +34,7 @@ async function indexProblems(
 ): Promise<string[]> {
   const indexes = await database.query(
     `SELECT index_class.relname AS index_name, index_data.indisunique AS is_unique,
+      index_data.indpred IS NOT NULL AS is_partial,
       array_to_json(array_agg(attribute.attname ORDER BY key.ordinality)) AS fields
     FROM pg_index AS index_data
     JOIN pg_class AS table_class ON table_class.oid = index_data.indrelid
@@ -42,7 +43,7 @@ async function indexProblems(
     JOIN unnest(index_data.indkey) WITH ORDINALITY AS key(attnum, ordinality) ON true
     JOIN pg_attribute AS attribute ON attribute.attrelid = table_class.oid AND attribute.attnum = key.attnum
     WHERE namespace.nspname = current_schema() AND table_class.relname = $1
-    GROUP BY index_class.relname, index_data.indisunique`,
+    GROUP BY index_class.relname, index_data.indisunique, index_data.indpred`,
     [definition.storage],
   );
   return definition.indexes.flatMap((index) => {
@@ -56,7 +57,11 @@ async function indexProblems(
     };
     const present = indexes.rows.filter(sameFields);
     if (!present.length) return [`missing index "${name}"`];
-    if (!present.some((item) => item.is_unique === (index.unique === true)))
+    if (
+      !present.some(
+        (item) => item.is_unique === (index.unique === true) && item.is_partial !== true,
+      )
+    )
       return [`incompatible index "${name}"`];
     return [];
   });

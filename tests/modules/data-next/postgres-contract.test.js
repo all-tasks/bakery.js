@@ -2,6 +2,9 @@ import { afterEach } from 'bun:test';
 import { createContext } from '#lib/context';
 import { runSteps } from '#lib/steps';
 import Data from '../../../modules/data-next/index.js';
+import { runFirstPrepareContract } from './contract/first-prepare.js';
+import { runIndexSubstitutionContract } from './contract/index-substitution.js';
+import { runNativeValuesContract } from './contract/native-values.js';
 import { runContractSuite } from './contract/suite.js';
 
 const url = process.env.DATA_NEXT_PG_URL ?? 'postgres://bakery:bakery@127.0.0.1:55432/bakery_test';
@@ -80,6 +83,53 @@ async function createSchemaDriftCase() {
     declareDriftedModel: (target) => target.model('user', { fields: { name: 'number' } }),
   };
 }
+// F-1 (docs.local/R0911-data-next-inc9-fix3-codex-review.md, BLOCKER 1): PostgreSQL's `double
+// precision` storage physically accepts `Infinity` written through the native escape hatch
+// (bypassing `encodeValue`'s own `Number.isFinite` check on the portable write path) - decoded here
+// by `codec.ts`'s own `Number.isFinite` check on the way out (see the runtime fix in this task).
+async function createNonPortableValueCase() {
+  const data = wrappedCreate();
+  const probe = data.model('probe', { fields: { score: 'number?' } });
+  await data.open();
+  const row = await probe.create({ score: null });
+  await data.native.run('UPDATE probe SET score = $1 WHERE id = $2', [
+    Number.POSITIVE_INFINITY,
+    row.id,
+  ]);
+  return { data, read: () => probe.findById(row.id) };
+}
+// F-2 (same review, BLOCKER 2): the coordinator's ruling direction - a *declared, non-nullable*
+// unique index (a full index, no partial predicate) quietly substituted for an otherwise identical
+// partial index. `indexProblems()` now compares `pg_index.indpred` (see the runtime fix in this
+// task), so a partial substitute is "incompatible" rather than silently accepted.
+async function createIndexSubstituteDriftCase() {
+  const key = crypto.randomUUID();
+  const initial = wrappedCreate({ key });
+  const initialAccounts = initial.model('account', {
+    fields: { email: 'string' },
+    indexes: [{ fields: ['email'], unique: true }],
+  });
+  await initial.open();
+  await initialAccounts.findMany();
+  const indexes = await initial.native.query(
+    `SELECT indexname FROM pg_indexes WHERE schemaname = current_schema() AND tablename = 'account' AND indexname LIKE 'data_next_%'`,
+  );
+  const declaredName = indexes[0].indexname;
+  await initial.native.run(`DROP INDEX "${declaredName}"`);
+  await initial.native.run(
+    `CREATE UNIQUE INDEX "${declaredName}" ON "account" (email) WHERE email IS NOT NULL`,
+  );
+  await initial.close();
+  return {
+    data: wrappedCreate({ key }),
+    declareModel(data) {
+      return data.model('account', {
+        fields: { email: 'string' },
+        indexes: [{ fields: ['email'], unique: true }],
+      });
+    },
+  };
+}
 afterEach(async () => {
   for (const name of schemas) await admin(`DROP SCHEMA IF EXISTS "${name}" CASCADE`);
   schemas.clear();
@@ -97,3 +147,11 @@ runContractSuite({
     await runSteps([step, inspect], context);
   },
 });
+runNativeValuesContract({ createNonPortableValueCase, name: 'postgres' });
+runIndexSubstitutionContract({ createIndexSubstituteDriftCase, name: 'postgres' });
+// PostgreSQL's `ensure()` only ever creates a brand-new table's unique index in the same statement
+// that creates the table itself (see adapters/postgres/schema.ts's `createTableAndIndexes`) - there
+// is no window to seed conflicting rows into a table that does not exist yet, so this runner cannot
+// construct the "pre-existing data collides with the first prepare's own index" precondition and
+// omits the optional recoverable-first-prepare hook (see task brief concerns, not a capability skip).
+runFirstPrepareContract({ createData: wrappedCreate, name: 'postgres' });

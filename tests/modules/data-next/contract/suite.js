@@ -11,24 +11,16 @@ import { runQueryErrorsContract } from './query-errors.js';
  * real backends; they do not expose a driver to the contract. Backend-native behavior belongs in
  * that backend's dedicated tests.
  *
- * A runner supplies a name and hooks: `createData`, `createOpenFailureCase`, `createSchemaDriftCase`,
- * `runContextStep`, and `cleanup` are required. `createIndexSubstituteDriftCase`,
- * `createNonPortableValueCase`, and `createRecoverableFirstPrepareCase` are optional - a runner
- * omits one when its backend genuinely cannot produce the precondition it needs (see each hook's
- * own test in `declaration-schema.js` for what that precondition is), and the corresponding test
- * skips for that backend rather than asserting nothing. The contract creates and holds every session
- * whose identity and behavior it asserts. A runner therefore supplies no concurrency report,
- * counter, scheduler, or outcome. Backend-native setup stays on the runner side of this seam;
- * `contract/**` is portable.
+ * A runner supplies a name and five hooks: `createData`, the two failure-case factories,
+ * `runContextStep`, and `cleanup`. The contract creates and holds every session whose identity and
+ * behavior it asserts. A runner therefore supplies no concurrency report, counter, scheduler, or
+ * outcome. Backend-native setup stays on the runner side of this seam; `contract/**` is portable.
  */
 function runContractSuite({
   name,
   createData,
   createOpenFailureCase,
   createSchemaDriftCase,
-  createIndexSubstituteDriftCase,
-  createNonPortableValueCase,
-  createRecoverableFirstPrepareCase,
   runContextStep,
   cleanup,
 }) {
@@ -52,9 +44,6 @@ function runContractSuite({
     runLifecycleContract({ createData: trackedCreateData, createOpenFailureCase, name, trackData });
     runDeclarationSchemaContract({
       createData: trackedCreateData,
-      createIndexSubstituteDriftCase,
-      createNonPortableValueCase,
-      createRecoverableFirstPrepareCase,
       createSchemaDriftCase,
       name,
       trackData,

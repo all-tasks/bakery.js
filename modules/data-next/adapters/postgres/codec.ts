@@ -22,7 +22,7 @@ function decodeValue(field: FieldMeta, value: unknown): PortableValue {
   }
   // pg already decodes jsonb. A returned string is a JSON string value, not JSON text to parse.
   if (field.base === 'json') return value as PortableValue;
-  if (field.base === 'number' && typeof value !== 'number')
+  if (field.base === 'number' && (typeof value !== 'number' || !Number.isFinite(value)))
     throw new DataError('invalid_data', 'invalid stored number');
   if (field.base === 'boolean' && typeof value !== 'boolean')
     throw new DataError('invalid_data', 'invalid stored boolean');

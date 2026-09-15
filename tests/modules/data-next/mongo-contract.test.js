@@ -16,6 +16,9 @@ import net from 'node:net';
 import { createContext } from '#lib/context';
 import { runSteps } from '#lib/steps';
 import Data from '../../../modules/data-next/index.js';
+import { runFirstPrepareContract } from './contract/first-prepare.js';
+import { runIndexSubstitutionContract } from './contract/index-substitution.js';
+import { runNativeValuesContract } from './contract/native-values.js';
 import { runContractSuite } from './contract/suite.js';
 
 const url = process.env.DATA_NEXT_MONGO_URL ?? 'mongodb://127.0.0.1:27017';
@@ -107,12 +110,11 @@ async function createSchemaDriftCase() {
   };
 }
 
-// F-1 (docs.local/R0911-data-next-inc9-fix2-codex-review.md, BLOCKER 1): BSON is a strictly larger
+// F-1 (docs.local/R0911-data-next-inc9-fix3-codex-review.md, BLOCKER 1): BSON is a strictly larger
 // value space than the portable contract - it can natively hold a non-finite `number` no SQL
 // `double precision`/`REAL` decode path here is known to reject the same way (see
-// sqlite-contract.test.js's own `createNonPortableValueCase` for the one other backend that shares
-// this exact scenario; PostgreSQL's decode does not yet validate numeric finiteness at all - a
-// pre-existing gap out of this task's approved scope, so its runner omits this hook entirely).
+// sqlite-contract.test.js's and postgres-contract.test.js's own `createNonPortableValueCase` for the
+// other two backends that share this exact scenario).
 async function createNonPortableValueCase() {
   const data = createData();
   const probe = data.model('probe', { fields: { score: 'number?' } });
@@ -124,7 +126,7 @@ async function createNonPortableValueCase() {
   return { data, read: () => probe.findById(row.id) };
 }
 
-// F-2 (same review, BLOCKER 2): the coordinator's ruling direction - a *declared, non-nullable*
+// F-2 (fix3 review, BLOCKER 2): the coordinator's ruling direction - a *declared, non-nullable*
 // unique index (a full index, no partial predicate expected) quietly substituted for an otherwise
 // identical partial index - as opposed to the reverse direction the prior increment's adapter test
 // actually covered (see this task's report for why that test was removed as a now-redundant,
@@ -158,8 +160,10 @@ async function createIndexSubstituteDriftCase() {
   };
 }
 
-// F-3 (same review, BLOCKER 3): no SQL adapter can reproduce this precondition at all (see
-// declaration-schema.js's own comment on this hook), so only this runner supplies it.
+// F-3 (fix3 review, BLOCKER 3): no SQL adapter can reproduce this precondition at all - an
+// adapter's `ensure()` only ever creates a brand-new table's unique index in the same statement
+// that creates the table itself, so there is no window to seed conflicting rows first (see
+// contract/first-prepare.js's own comment on this optional hook) - so only this runner supplies it.
 async function createRecoverableFirstPrepareCase() {
   const data = createData();
   await data.open();
@@ -197,11 +201,11 @@ afterEach(async () => {
 runContractSuite({
   cleanup: async () => {},
   createData,
-  createIndexSubstituteDriftCase,
-  createNonPortableValueCase,
   createOpenFailureCase,
-  createRecoverableFirstPrepareCase,
   createSchemaDriftCase,
   name: 'mongo',
   runContextStep,
 });
+runNativeValuesContract({ createNonPortableValueCase, name: 'mongo' });
+runIndexSubstitutionContract({ createIndexSubstituteDriftCase, name: 'mongo' });
+runFirstPrepareContract({ createData, createRecoverableFirstPrepareCase, name: 'mongo' });
