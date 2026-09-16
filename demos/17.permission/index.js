@@ -14,8 +14,8 @@ import Data from '#modules/data';
 import { Permission } from '#modules/permission';
 import { Router } from '#modules/router';
 
-const data = new Data();
-data.register({ dialect: 'sqlite', file: ':memory:' });
+const data = new Data({ name: 'permission-demo', dialect: 'sqlite', file: ':memory:' });
+await data.open();
 const permission = new Permission({ data });
 
 await permission.createNode({ name: 'public', apis: ['GET:/health'] });

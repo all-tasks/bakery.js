@@ -73,7 +73,19 @@ A radix-tree router (`Node` + `Route` + `Router`) exposed as a `Step` factory vi
 
 ### Other modules
 
-`modules/jwt` and `modules/session` exist but are not yet re-exported from `modules/index.ts` (only `./router/index` is exported) — treat them as in-progress unless a task specifically routes through them. `modules/store` is a planned abstraction for shared temp storage (session/cache) synced across nodes — currently doc-only (README, no implementation).
+`modules/data` is the data layer: one `Data` instance owns one backend resource (SQLite,
+PostgreSQL or MongoDB), declared models are reached through `data.model(name, definition)`, and
+`open()`/`close()` are the only ways in and out. Its public surface and error contract are in
+`modules/data/README.md`; PostgreSQL and MongoDB drivers are optional peer dependencies loaded
+through a dynamic `import()`, so a consumer installs only the backend it uses.
+
+`modules/permission` builds authorization on top of it (API tree, roles, users, audit trail, data
+conditions) and stays on channel one — no `raw`, no `native`, no cross-model transactions; see
+`modules/permission/README.md`. `modules/resources` and `modules/schema` are likewise real but not
+re-exported from `modules/index.ts` (which exports `router`, `permission`, and `resources`).
+`modules/jwt` and `modules/session` exist but are not wired up — treat them as in-progress unless a
+task specifically routes through them. `modules/store` is a planned abstraction for shared temp
+storage (session/cache) synced across nodes — currently doc-only (README, no implementation).
 
 ## Conventions
 

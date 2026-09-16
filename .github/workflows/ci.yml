@@ -68,5 +68,5 @@ jobs:
       - name: Tests
         run: bun run test:all
         env:
-          DATA_NEXT_PG_URL: postgres://bakery:bakery@127.0.0.1:5432/bakery_test
-          DATA_NEXT_MONGO_URL: mongodb://127.0.0.1:27017
+          DATA_PG_URL: postgres://bakery:bakery@127.0.0.1:5432/bakery_test
+          DATA_MONGO_URL: mongodb://127.0.0.1:27017

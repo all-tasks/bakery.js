@@ -25,8 +25,13 @@ const entries = scan();
 /**
  * Files whose oversize is accepted, frozen at their current size. Shrink a file below its limit
  * and remove its entry here (and its `biome-ignore` marker) in the same change.
+ *
+ * The set is empty today: the two entries it used to carry (`modules/data/dialects/sqlite.ts` and
+ * `tests/modules/data/suite.js`) belonged to the retired data implementation and left the tree
+ * with it. A non-empty entry here is debt, not a licence - add one only for a file that genuinely
+ * predates the budget.
  */
-const FROZEN = new Set(['modules/data/dialects/sqlite.ts', 'tests/modules/data/suite.js']);
+const FROZEN = new Set([]);
 
 describe('architecture - file size budget', () => {
   test('nothing reaches the 2048-line red line', () => {

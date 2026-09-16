@@ -1,13 +1,13 @@
 // Audit trail shape/pagination (P1-5), the DataError handling boundary and retry policy (P1-2),
 // and the epoch/audit failure-consistency invariants inherited from the P0 round.
 
-import { describe, expect, spyOn, test } from 'bun:test';
+import { describe, expect, test } from 'bun:test';
 
 import { HttpError } from '#lib/errors';
-import { DataError, Model } from '#modules/data';
+import { DataError } from '#modules/data';
 import { toHttpError, withBoundedRetry } from '#modules/permission';
 
-import { createPermissionFixture } from './permission.fixture.js';
+import { createPermissionFixture, interceptData } from './permission.fixture.js';
 
 const STATUS_BY_CODE = {
   unique_violation: 409,
@@ -21,10 +21,10 @@ const STATUS_BY_CODE = {
 };
 
 describe('module "permission" - audit and errors', () => {
-  const { createPermission } = createPermissionFixture();
+  const { createOpenPermission } = createPermissionFixture();
 
   test('increments epoch and writes audit records on authorization writes', async () => {
-    const permission = createPermission();
+    const permission = await createOpenPermission();
     const before = await permission.resolvePermissions('nobody');
     await permission.createNode({ name: 'audited', apis: [] });
     const after = await permission.resolvePermissions('nobody');
@@ -33,7 +33,7 @@ describe('module "permission" - audit and errors', () => {
   });
 
   test('uses the injected clock for audit timestamps', async () => {
-    const permission = createPermission({ now: () => 123_456 });
+    const permission = await createOpenPermission({ now: () => 123_456 });
     await permission.createNode({ name: 'clocked', apis: [] });
     expect((await permission.listAudit())[0].at).toBe(123_456);
   });
@@ -41,7 +41,7 @@ describe('module "permission" - audit and errors', () => {
   // P1-5: the audited entity's revision is a real column, and `via` records the actual origin
   // instead of the old `internal:<revision>` encoding.
   test('stores the entity revision in its own column and the real origin in via', async () => {
-    const permission = createPermission();
+    const permission = await createOpenPermission();
     const node = await permission.createNode({ name: 'revision-node', apis: [] });
     const role = await permission.createRole({ name: 'revision-role', grants: [node.id] });
     await permission.upsertUser('revision-user', { roles: [role.id] });
@@ -54,7 +54,7 @@ describe('module "permission" - audit and errors', () => {
   });
 
   test('paginates the audit log explicitly with a stable order', async () => {
-    const permission = createPermission();
+    const permission = await createOpenPermission();
     for (let index = 0; index < 5; index += 1) {
       await permission.createNode({ name: `paged-${index}`, apis: [] });
     }
@@ -71,7 +71,7 @@ describe('module "permission" - audit and errors', () => {
   });
 
   test('filters the audit log by op, target type, and target id', async () => {
-    const permission = createPermission();
+    const permission = await createOpenPermission();
     const node = await permission.createNode({ name: 'filter-node', apis: [] });
     await permission.setNodeApis(node.id, ['GET:/filtered']);
     expect((await permission.listAudit({ op: 'create' })).length).toBe(1);
@@ -128,21 +128,21 @@ describe('module "permission" - audit and errors', () => {
 
   // P0-7: epoch-first ordering means an epoch write failure must block the entity write entirely.
   test('blocks the entity write entirely when the epoch write fails, leaving no orphaned mutation', async () => {
-    const permission = createPermission();
-    const originalCreate = Model.prototype.create;
-    const spy = spyOn(Model.prototype, 'create').mockImplementation(function (data) {
-      if ('name' in data && 'value' in data && Object.keys(data).length === 2) {
-        throw new Error('epoch store unavailable');
-      }
-      return originalCreate.call(this, data);
-    });
-    try {
-      await expect(permission.createNode({ name: 'epoch-fault', apis: [] })).rejects.toThrow(
-        'epoch store unavailable',
-      );
-    } finally {
-      spy.mockRestore();
-    }
+    let failEpoch = true;
+    const permission = await createOpenPermission({}, (data) =>
+      interceptData(data, {
+        state: {
+          create: (original, input) => {
+            if (failEpoch) throw new Error('epoch store unavailable');
+            return original(input);
+          },
+        },
+      }),
+    );
+    await expect(permission.createNode({ name: 'epoch-fault', apis: [] })).rejects.toThrow(
+      'epoch store unavailable',
+    );
+    failEpoch = false;
     // If the earlier attempt had committed the node despite the epoch failure, this would throw a
     // unique_violation DataError instead of resolving - the name would already be taken.
     await expect(permission.createNode({ name: 'epoch-fault', apis: [] })).resolves.toBeDefined();
@@ -151,20 +151,22 @@ describe('module "permission" - audit and errors', () => {
   // Audit is written last, so an audit failure still leaves the epoch advanced and the entity
   // committed - the residual gap is an incomplete audit trail, never a stale epoch.
   test('advances the epoch and commits the entity even when the trailing audit write fails', async () => {
-    const permission = createPermission();
+    let failAudit = true;
+    const permission = await createOpenPermission({}, (data) =>
+      interceptData(data, {
+        audit: {
+          create: (original, input) => {
+            if (failAudit) throw new Error('audit store unavailable');
+            return original(input);
+          },
+        },
+      }),
+    );
     const before = await permission.resolvePermissions('audit-fault-probe');
-    const originalCreate = Model.prototype.create;
-    const spy = spyOn(Model.prototype, 'create').mockImplementation(function (data) {
-      if ('op' in data && 'targetType' in data) throw new Error('audit store unavailable');
-      return originalCreate.call(this, data);
-    });
-    try {
-      await expect(permission.createNode({ name: 'audit-fault', apis: [] })).rejects.toThrow(
-        'audit store unavailable',
-      );
-    } finally {
-      spy.mockRestore();
-    }
+    await expect(permission.createNode({ name: 'audit-fault', apis: [] })).rejects.toThrow(
+      'audit store unavailable',
+    );
+    failAudit = false;
     const after = await permission.resolvePermissions('audit-fault-probe');
     expect(after.epoch).toBe(before.epoch + 1);
     // The node was in fact created despite the audit failure - proven by the unique_violation.
@@ -172,7 +174,7 @@ describe('module "permission" - audit and errors', () => {
   });
 
   test('does not double-audit when two concurrent grant updates conflict', async () => {
-    const permission = createPermission();
+    const permission = await createOpenPermission();
     const node = await permission.createNode({ name: 'audit-race-node', apis: [] });
     const role = await permission.createRole({ name: 'audit-race-role', grants: [] });
     const outcomes = await Promise.allSettled([

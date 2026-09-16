@@ -83,11 +83,14 @@ await users.create({ email: 'a@example.com', active: true, tags: [], meta: {} })
 await users.findById(id);
 await users.findOne({ where: { email: 'a@example.com' } });
 await users.findMany({ where: { active: true }, orderBy: { createdAt: 'desc' }, limit: 20 });
+await users.count({ where: { active: true } });
+await users.exists({ where: { email: 'a@example.com' } });
 await users.updateById(id, { active: false }, { revision });
 await users.deleteById(id);
 ```
 
 - Missing rows and optimistic-lock failures from `updateById()` throw `DataError` with `not_found` or `conflict` codes.
+- `count()` and `exists()` take the same `where` as `findMany()` and nothing else: paging and ordering are rejected rather than silently ignored, so a bounded read can never be mistaken for a total.
 - `id`, `revision`, `createdAt`, and `updatedAt` are mandatory framework fields. They cannot be disabled, renamed, or redeclared in the initial API.
 - Field declarations are limited to `string`, `number`, `boolean`, `json`, nullable `?` forms, and `['string']`.
 - Index declarations support ordered field lists and `unique` only. Backend-specific index options belong to native access.

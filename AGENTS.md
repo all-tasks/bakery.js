@@ -73,15 +73,24 @@ bakery.js/
 │   ├── steps.ts           # Step execution engine (onion model)
 │   └── types.ts           # TypeScript interfaces and types
 ├── modules/               # Modular extensions
+│   ├── data/              # Data layer: one backend resource (SQLite/PostgreSQL/MongoDB) + models
+│   ├── permission/        # Authorization: API tree, roles, users, audit, data conditions
+│   ├── resources/         # Resource catalog
 │   ├── router/            # Radix tree router
-│   ├── jwt/               # JWT handling
-│   └── session/           # Session management
+│   ├── schema/            # Schema validation
+│   ├── jwt/               # JWT handling (in progress)
+│   └── session/           # Session management (in progress)
 ├── tests/                 # Test files (mirrors src structure)
 │   ├── lib/
-│   └── modules/router/
+│   ├── modules/
+│   └── architecture/      # structural contracts (run under `bun test`, not Vitest)
 ├── demos/                 # Usage examples
 └── index.ts               # Main entry point
 ```
+
+`tests/modules/data/**`, `tests/modules/permission/**` and `tests/architecture/**` import
+`bun:test` (they drive real `bun:sqlite`/`pg`/`mongodb` sessions, or assert over the source tree),
+so they run from `bun run test:all`'s Bun leg while `bun run test` covers the rest under Vitest.
 
 ## Code Style Guidelines
 
@@ -329,5 +338,6 @@ Chinese-language operating details (verified architecture notes, fact-check of d
 verification baseline, workflow specifics, and red lines) live in
 `docs.local/R0816-agent-guidance.md`. Treat it as binding in this repo; the sections above remain
 authoritative on style and architecture. Note: `modules/index.ts` exports router, permission,
-and resources (schema/jwt/session/store are not re-exported), and docs under `docs/` are empty
-placeholders — real documentation is in `docs.local/` and `modules/*/README.md`.
+and resources (data, schema, jwt, session and store are not re-exported from that barrel), and
+`modules/*/README.md` plus `docs.local/` carry the real documentation — `docs/` itself is a
+tracked-but-thin shell.

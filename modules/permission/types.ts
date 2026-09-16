@@ -1,5 +1,4 @@
 import type Data from '#modules/data';
-import type { Scope } from '#modules/data';
 
 export interface Condition {
   readonly field: string;
@@ -64,9 +63,8 @@ export interface AuditEntry {
 /** Configuration of the permission facade. Exported publicly (P1-4) so an application can name the
  *  type of the object it passes to `new Permission(...)` without re-declaring it. */
 export interface PermissionOptions {
+  /** The one backend resource every permission model is declared on. */
   readonly data: Data;
-  readonly scope?: Scope;
-  readonly database?: string;
   readonly now?: () => number;
   readonly actor?: { readonly kind: string; readonly id: string };
   /** Milliseconds a resolved payload stays fresh. 1000-5000. Default 1000. */

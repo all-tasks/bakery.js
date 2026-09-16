@@ -20,7 +20,7 @@ export async function ensureBuiltinNode(store: PermissionStore, name: string): P
     if (!existing) {
       try {
         await store.bumpEpoch();
-        const row = await store.nodes.create({ name, apis: [], builtin: true });
+        const row = await store.nodes.create({ name, parentId: null, apis: [], builtin: true });
         await store.audit({
           op: 'create',
           targetType: 'node',
@@ -37,23 +37,24 @@ export async function ensureBuiltinNode(store: PermissionStore, name: string): P
     if (existing.builtin && existing.parentId == null) return existing;
     try {
       await store.bumpEpoch();
-      const result = await store.nodes.updateById(
+      const updated = await store.nodes.updateById(
         existing.id,
         { builtin: true, parentId: null },
         { revision: existing.revision },
       );
-      if (result.row) {
-        await store.audit({
-          op: 'update',
-          targetType: 'node',
-          targetId: result.row.id,
-          revision: result.row.revision,
-          via: 'seed',
-        });
-        return result.row;
-      }
+      await store.audit({
+        op: 'update',
+        targetType: 'node',
+        targetId: updated.id,
+        revision: updated.revision,
+        via: 'seed',
+      });
+      return updated;
     } catch (error) {
-      if (!(error instanceof DataError) || error.code !== 'conflict') throw error;
+      // A lost race (conflict) and a row deleted between the read and this write (not_found) mean
+      // the same thing to a reconciler: re-read and reconcile, rather than fail the seed.
+      if (!(error instanceof DataError)) throw error;
+      if (error.code !== 'conflict' && error.code !== 'not_found') throw error;
     }
   }
   throw new Error(`unable to establish builtin node "${name}"`);
@@ -73,7 +74,13 @@ export async function ensureBuiltinRole(
     if (!existing) {
       try {
         await store.bumpEpoch();
-        const row = await store.roles.create({ name, grants: [rootNodeId], builtin: true });
+        const row = await store.roles.create({
+          name,
+          description: null,
+          builtin: true,
+          grants: [rootNodeId],
+          conditions: null,
+        });
         await store.audit({
           op: 'create',
           targetType: 'role',
@@ -93,23 +100,24 @@ export async function ensureBuiltinRole(
     if (existing.builtin && grants.length === existing.grants.length) return existing;
     try {
       await store.bumpEpoch();
-      const result = await store.roles.updateById(
+      const updated = await store.roles.updateById(
         existing.id,
         { builtin: true, grants },
         { revision: existing.revision },
       );
-      if (result.row) {
-        await store.audit({
-          op: 'update',
-          targetType: 'role',
-          targetId: result.row.id,
-          revision: result.row.revision,
-          via: 'seed',
-        });
-        return result.row;
-      }
+      await store.audit({
+        op: 'update',
+        targetType: 'role',
+        targetId: updated.id,
+        revision: updated.revision,
+        via: 'seed',
+      });
+      return updated;
     } catch (error) {
-      if (!(error instanceof DataError) || error.code !== 'conflict') throw error;
+      // A lost race (conflict) and a row deleted between the read and this write (not_found) mean
+      // the same thing to a reconciler: re-read and reconcile, rather than fail the seed.
+      if (!(error instanceof DataError)) throw error;
+      if (error.code !== 'conflict' && error.code !== 'not_found') throw error;
     }
   }
   throw new Error(`unable to establish builtin role "${name}"`);

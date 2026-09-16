@@ -4,7 +4,7 @@
 // private fields.
 
 import { HttpError } from '#lib/errors';
-import type { Scope } from '#modules/data';
+import type Data from '#modules/data';
 import { DataError } from '#modules/data';
 
 import { withBoundedRetry } from './errors.js';
@@ -38,10 +38,10 @@ class PermissionStore {
   #epochCache: { value: number; expires: number } | undefined;
 
   constructor(
-    scope: Scope,
+    data: Data,
     options: { now: () => number; actor: { kind: string; id: string }; cacheTtl: number },
   ) {
-    this.models = createPermissionModels(scope);
+    this.models = createPermissionModels(data);
     this.#now = options.now;
     this.#actor = options.actor;
     this.#cacheTtl = options.cacheTtl;
@@ -108,7 +108,7 @@ class PermissionStore {
     });
   }
 
-  async listAudit(query: AuditQuery): Promise<AuditRow[]> {
+  async listAudit(query: AuditQuery): Promise<readonly AuditRow[]> {
     const where: Record<string, unknown> = {};
     if (query.op !== undefined) where.op = query.op;
     if (query.targetType !== undefined) where.targetType = query.targetType;
@@ -159,12 +159,12 @@ class PermissionStore {
       const existing = await this.models.locks.findOne({ where: { name } });
       if (existing && existing.expiresAt <= now) {
         try {
-          const result = await this.models.locks.updateById(
+          const updated = await this.models.locks.updateById(
             existing.id,
             { expiresAt: now + LOCK_TTL_MS },
             { revision: existing.revision },
           );
-          if (result.row) return { id: result.row.id };
+          return { id: updated.id };
         } catch (error) {
           if (!(error instanceof DataError) || error.code !== 'conflict') throw error;
         }
@@ -210,7 +210,7 @@ class PermissionStore {
     return new Set(rows.map((row) => row.id));
   }
 
-  findRolesByIds(ids: readonly string[]): Promise<RoleRow[]> {
+  findRolesByIds(ids: readonly string[]): Promise<readonly RoleRow[]> {
     if (ids.length === 0) return Promise.resolve([]);
     return this.models.roles.findMany({ where: { id: { in: [...ids] } } });
   }

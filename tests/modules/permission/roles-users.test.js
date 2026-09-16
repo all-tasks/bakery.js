@@ -7,7 +7,7 @@ import { HttpError } from '#lib/errors';
 import { createPermissionFixture } from './permission.fixture.js';
 
 describe('module "permission" - roles and users', () => {
-  const { createPermission } = createPermissionFixture();
+  const { createOpenPermission } = createPermissionFixture();
 
   async function seededAdminRole(permission) {
     await permission.seed();
@@ -16,7 +16,7 @@ describe('module "permission" - roles and users', () => {
   }
 
   test('binds new users to everyone automatically and preserves it across updates', async () => {
-    const permission = createPermission();
+    const permission = await createOpenPermission();
     await permission.seed();
     const role = await permission.createRole({ name: 'extra', grants: [] });
     const created = await permission.upsertUser('member-1', { roles: [role.id] });
@@ -28,7 +28,7 @@ describe('module "permission" - roles and users', () => {
   });
 
   test('rejects upsertUser clearing roles on the only admin user', async () => {
-    const permission = createPermission();
+    const permission = await createOpenPermission();
     const adminId = await seededAdminRole(permission);
     await permission.upsertUser('sole-admin', { roles: [adminId] });
     await expect(permission.upsertUser('sole-admin', { roles: [] })).rejects.toBeInstanceOf(
@@ -37,14 +37,14 @@ describe('module "permission" - roles and users', () => {
   });
 
   test('rejects a role reference that does not exist', async () => {
-    const permission = createPermission();
+    const permission = await createOpenPermission();
     await expect(permission.upsertUser('ghost', { roles: ['nope'] })).rejects.toThrow(
       'role does not exist',
     );
   });
 
   test('rejects a grant reference that does not exist', async () => {
-    const permission = createPermission();
+    const permission = await createOpenPermission();
     await expect(permission.createRole({ name: 'dangling', grants: ['nope'] })).rejects.toThrow(
       'grant node does not exist',
     );
@@ -56,7 +56,7 @@ describe('module "permission" - roles and users', () => {
   });
 
   test('serializes concurrent admin deletions so at least one admin survives', async () => {
-    const permission = createPermission();
+    const permission = await createOpenPermission();
     const adminId = await seededAdminRole(permission);
     await permission.upsertUser('admin-race-one', { roles: [adminId] });
     await permission.upsertUser('admin-race-two', { roles: [adminId] });
@@ -72,7 +72,7 @@ describe('module "permission" - roles and users', () => {
   });
 
   test('prevents deleting the final admin but permits deleting one of two admins', async () => {
-    const permission = createPermission();
+    const permission = await createOpenPermission();
     const adminId = await seededAdminRole(permission);
     await permission.upsertUser('admin-one', { roles: [adminId] });
     await expect(permission.deleteUser('admin-one')).rejects.toBeInstanceOf(HttpError);
@@ -81,7 +81,7 @@ describe('module "permission" - roles and users', () => {
   });
 
   test('allows builtin roles to gain a grant but not lose their root grant', async () => {
-    const permission = createPermission();
+    const permission = await createOpenPermission();
     await permission.seed();
     const admin = (await permission.listAudit({ op: 'create', targetType: 'role' }))[0];
     const root = (await permission.listAudit({ op: 'create', targetType: 'node' }))[0];
@@ -95,7 +95,7 @@ describe('module "permission" - roles and users', () => {
   });
 
   test('seed corrects a poisoned "admin" role to hold the required root grant and builtin flag', async () => {
-    const permission = createPermission();
+    const permission = await createOpenPermission();
     const poisonedAdmin = await permission.createRole({ name: 'admin', grants: [] });
     await permission.seed();
     // Removing the (now-present) root grant is rejected only because seed() marked the role
@@ -106,7 +106,7 @@ describe('module "permission" - roles and users', () => {
   });
 
   test('refuses to delete a role that is still assigned and a builtin role', async () => {
-    const permission = createPermission();
+    const permission = await createOpenPermission();
     const adminId = await seededAdminRole(permission);
     const assigned = await permission.createRole({ name: 'assigned', grants: [] });
     await permission.upsertUser('assigned-user', { roles: [assigned.id] });
@@ -116,12 +116,12 @@ describe('module "permission" - roles and users', () => {
   });
 
   test('returns zero when deleting an absent user', async () => {
-    const permission = createPermission();
+    const permission = await createOpenPermission();
     await expect(permission.deleteUser('absent')).resolves.toBe(0);
   });
 
   test('absorbs a concurrent first write of the same user instead of leaking unique_violation', async () => {
-    const permission = createPermission();
+    const permission = await createOpenPermission();
     const role = await permission.createRole({ name: 'upsert-role', grants: [] });
     const outcomes = await Promise.allSettled([
       permission.upsertUser('race-upsert', { roles: [role.id] }),

@@ -1,348 +1,349 @@
-// Data - top-level entry point: database registration/connect/close, the scope/model factory, the
-// channel-2 db() escape hatch, and the context() request-time injection Step. See
-// modules/data/README.md for the public contract.
+// The public `Data` class (INC-2 scope): one configured backend resource with an explicit,
+// awaitable open()/close() lifecycle. Construction only validates and stores configuration - zero
+// I/O until open() runs (see internal/lifecycle.ts's DataLifecycle, the single point that owns
+// state and gates native/raw access). model() declares models synchronously and may be called
+// before or after open() (see internal/declaration.ts); its returned Model binds on first command.
+//
+// The runtime `Model` class, its constructor token, and the factory that builds an instance all
+// live below as module-private state, reachable only from this file. `Data#model()` is the sole
+// way to obtain a `Model`: nothing outside this module can import the class or forge the token, so
+// `new someModel.constructor(...)` fails the same as `new` on a name nobody can even write down.
+// `./Model.ts` exports only the public structural type - no runtime value - for other modules
+// (`internal/context.ts`, this module's tests) to name the instance shape against.
+//
+// A Bakery-driven awaitable close callback (registering `Data#close` with a host lifecycle so a
+// shutting-down Bakery can await it) is deferred until Bakery grows that lifecycle API - see this
+// module's README, "Not implemented yet".
 
-import type { Context, Step } from '#lib/types';
-import { createSqliteDialect } from './dialects/sqlite.js';
 import { DataError } from './errors.js';
-import Scope from './Scope.js';
-import type { DatabaseConfig, Db, Dialect, RawHandle, ReadOnlyModel } from './types.js';
+import { createContextStep } from './internal/context.js';
+import { declareModel } from './internal/declaration.js';
+import { DataLifecycle } from './internal/lifecycle.js';
+import { ManagedMongoNative, ManagedSqlNative } from './internal/managedNative.js';
+import { establishSession } from './internal/openers.js';
+import type {
+  BackendSession,
+  ModelStore,
+  MongoNative,
+  NormalizedModelDefinition,
+  PortableRow,
+  ResolvedQuery,
+  SqlNative,
+} from './internal/ports.js';
+import { resolveQuery, resolveWhereOnly } from './internal/query.js';
+import { normalizeUserValues } from './internal/values.js';
+import type Model from './Model.js';
+import type { DataConfig, FieldsDef, IndexDefinition } from './types.js';
 
-interface DatabaseEntry {
-  readonly config: DatabaseConfig;
-  dialect?: Dialect;
-  /** Set while `#connectOne` is establishing the connection for this entry - concurrent callers
-   *  await this same promise instead of each racing to build their own `Dialect` (without this,
-   *  two concurrent first-uses of the same database would each create their own sqlite connection
-   *  - for `:memory:` two *entirely separate, empty* databases - and whichever one lost the race
-   *  to assign `entry.dialect` last would leak, never reachable to close). */
-  connecting?: Promise<Dialect>;
-  /** Set while `#closeOne` is closing this entry - concurrent callers await this same attempt
-   *  instead of each racing their own `close()`. Also lets a *failed* close (e.g. rejected by an
-   *  in-progress transaction) be retried for real: `closed` only flips to `true` once this promise
-   *  actually succeeds. */
-  closing?: Promise<void>;
-  closed: boolean;
+interface ModelDeclaration {
+  readonly fields: FieldsDef;
+  readonly storage?: string;
+  readonly indexes?: readonly IndexDefinition[];
 }
 
-interface ModelRegistration {
-  readonly scope: string;
-  readonly view: ReadOnlyModel;
+function assertSqliteConfig(record: Record<string, unknown>): void {
+  if (record.file !== undefined && typeof record.file !== 'string') {
+    throw new TypeError('sqlite Data configuration "file" must be a string');
+  }
 }
 
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
+function assertPostgresConfig(record: Record<string, unknown>): void {
+  if (typeof record.url !== 'string' || !record.url) {
+    throw new TypeError('postgres Data configuration requires a non-empty "url"');
+  }
 }
 
-/** Validates and narrows a raw `register()` config into the discriminated `DatabaseConfig` union
- *  - narrowing via destructure + `typeof` guards rather than casting (see modules/data's Phase 1
- *  retrospective decision log for why). */
-function validateConfig(config: unknown): DatabaseConfig {
-  if (!isPlainObject(config)) {
-    throw new TypeError('config must be an object');
+function assertMongoConfig(record: Record<string, unknown>): void {
+  if (typeof record.url !== 'string' || !record.url) {
+    throw new TypeError('mongo Data configuration requires a non-empty "url"');
+  }
+  if (typeof record.database !== 'string' || !record.database) {
+    throw new TypeError('mongo Data configuration requires a non-empty "database"');
+  }
+}
+
+const DIALECT_VALIDATORS: Readonly<Record<string, (record: Record<string, unknown>) => void>> = {
+  sqlite: assertSqliteConfig,
+  postgres: assertPostgresConfig,
+  mongo: assertMongoConfig,
+};
+
+function assertValidConfig(config: unknown): asserts config is DataConfig {
+  if (typeof config !== 'object' || config === null) {
+    throw new TypeError('Data configuration must be an object');
+  }
+  const record = config as Record<string, unknown>;
+  if (typeof record.name !== 'string' || !record.name) {
+    throw new TypeError('Data configuration requires a non-empty "name"');
   }
 
-  if (config.dialect === 'sqlite') {
-    const { file, options } = config;
-    if (file !== undefined && typeof file !== 'string') {
-      throw new TypeError('sqlite config.file must be a string');
+  const dialect = typeof record.dialect === 'string' ? record.dialect : undefined;
+  const validate = dialect ? DIALECT_VALIDATORS[dialect] : undefined;
+  if (!validate) {
+    throw new TypeError(
+      "Data configuration \"dialect\" must be one of 'sqlite' | 'postgres' | 'mongo', " +
+        `got ${String(record.dialect)}`,
+    );
+  }
+  validate(record);
+}
+
+// ------------------------------------------------------------------------------------------------
+// `Model` - module-private runtime class. See the file header for why nothing outside this module
+// can reach either the class or `MODEL_TOKEN` below.
+// ------------------------------------------------------------------------------------------------
+
+function defaultId(): string {
+  if (typeof Bun !== 'undefined' && typeof Bun.randomUUIDv7 === 'function') {
+    return Bun.randomUUIDv7();
+  }
+  return `${Date.now().toString(36).padStart(10, '0')}-${crypto.randomUUID()}`;
+}
+
+// Guards the constructor so `data.model()` (via `createModel()` below) is the only way to obtain a
+// `Model` - not just by omission from the public barrel (an application could otherwise still
+// reach the class through `someModel.constructor` and call `new` on it directly), but by requiring
+// a value nothing outside this module can produce. A plain private field wouldn't help here: the
+// check has to run inside the constructor itself, before `this` is usable at all.
+const MODEL_TOKEN: unique symbol = Symbol('data Model constructor token');
+
+// Command-envelope checks: the shape of the command itself (which row, how to write it), decided
+// without ever consulting a model's field definitions. These throw synchronously, before any
+// Promise is created, matching the repository convention that a caller's own argument mistake is a
+// `TypeError`. The query DSL (`where`/`orderBy`/`limit`/`offset`) is the same kind of mistake - a
+// caller passed something malformed - and is resolved synchronously too, via
+// `internal/query.ts#resolveQuery()`, before any I/O path starts. Only the *business content* of a
+// create/update payload (unknown/mistyped field values) depends on data already committed to the
+// backend in spirit only, not in fact - declared fields live in memory - but stays an async
+// `DataError('invalid_data')` raised from inside the async I/O path below, to keep create/update
+// and their surrounding transaction semantics uniform - see `internal/values.ts`.
+function assertId(id: unknown): asserts id is string {
+  if (typeof id !== 'string' || !id) throw new TypeError('id must be a non-empty string');
+}
+
+function assertPlainInput(value: unknown, label: string): asserts value is Record<string, unknown> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    throw new TypeError(`${label} must be an object`);
+  }
+}
+
+interface FindOneQuery {
+  readonly where?: unknown;
+}
+
+function assertFindOneQuery(query: unknown): asserts query is FindOneQuery {
+  assertPlainInput(query, 'findOne query');
+  for (const key of Object.keys(query)) {
+    if (key !== 'where') throw new TypeError(`findOne does not support query option "${key}"`);
+  }
+}
+
+function parseUpdateOptions(options: unknown): number | undefined {
+  if (options === undefined) return undefined;
+  assertPlainInput(options, 'update options');
+  if (!Object.hasOwn(options, 'revision')) {
+    for (const key of Object.keys(options)) throw new TypeError(`unknown update option "${key}"`);
+    return undefined;
+  }
+  if (Object.keys(options).length !== 1) throw new TypeError('unknown update option');
+  const revision = options.revision;
+  if (typeof revision !== 'number' || !Number.isSafeInteger(revision) || revision < 0) {
+    throw new TypeError('revision must be a non-negative safe integer');
+  }
+  return revision;
+}
+
+class ModelImpl {
+  readonly #definition: NormalizedModelDefinition;
+  readonly #lifecycle: DataLifecycle;
+
+  constructor(
+    token: typeof MODEL_TOKEN,
+    definition: NormalizedModelDefinition,
+    lifecycle: DataLifecycle,
+  ) {
+    if (token !== MODEL_TOKEN) {
+      throw new TypeError('Model cannot be constructed directly; use Data#model() instead');
     }
-    return { dialect: 'sqlite', file, options };
+    this.#definition = definition;
+    this.#lifecycle = lifecycle;
   }
 
-  if (config.dialect === 'postgres') {
-    const { url, options } = config;
-    if (typeof url !== 'string' || !url) {
-      throw new TypeError('postgres config.url must be a non-empty string');
-    }
-    return { dialect: 'postgres', url, options };
+  #store: ModelStore | undefined;
+  #preparation: Promise<ModelStore> | undefined;
+
+  create(input: unknown): Promise<PortableRow> {
+    assertPlainInput(input, 'create input');
+    return this.#create(input);
   }
 
-  if (config.dialect === 'mongo') {
-    const { url, database, options } = config;
-    if (typeof url !== 'string' || !url) {
-      throw new TypeError('mongo config.url must be a non-empty string');
-    }
-    if (typeof database !== 'string' || !database) {
-      throw new TypeError('mongo config.database must be a non-empty string');
-    }
-    return { dialect: 'mongo', url, database, options };
+  findById(id: unknown): Promise<PortableRow | null> {
+    assertId(id);
+    const query = resolveQuery(this.#definition, { where: { id } });
+    return this.#firstOf(query);
   }
 
-  throw new TypeError('config.dialect must be one of "sqlite" | "postgres" | "mongo"');
+  findOne(query: unknown): Promise<PortableRow | null> {
+    assertFindOneQuery(query);
+    const resolved = resolveQuery(this.#definition, query);
+    return this.#firstOf(resolved);
+  }
+
+  findMany(query: unknown = {}): Promise<readonly PortableRow[]> {
+    assertPlainInput(query, 'findMany query');
+    const resolved = resolveQuery(this.#definition, query);
+    return this.#withStore((store) => store.find(resolved));
+  }
+
+  updateById(id: unknown, patch: unknown, options?: unknown): Promise<PortableRow> {
+    assertId(id);
+    assertPlainInput(patch, 'update patch');
+    const expectedRevision = parseUpdateOptions(options);
+    return this.#updateById(id, patch, expectedRevision);
+  }
+
+  deleteById(id: unknown): Promise<boolean> {
+    assertId(id);
+    return this.#deleteById(id);
+  }
+
+  /** Number of rows matching `{ where }`. A real `COUNT(*)`, not `findMany().length`: the row
+   *  ceiling `findMany` enforces would otherwise silently cap the answer. */
+  count(query: unknown = {}): Promise<number> {
+    const where = resolveWhereOnly(this.#definition, query);
+    return this.#withStore((store) => store.count(where));
+  }
+
+  /** Whether at least one row matches `{ where }`, without reading a row back. */
+  exists(query: unknown = {}): Promise<boolean> {
+    const where = resolveWhereOnly(this.#definition, query);
+    return this.#withStore((store) => store.exists(where));
+  }
+
+  async #create(input: Record<string, unknown>): Promise<PortableRow> {
+    const values = normalizeUserValues(this.#definition, input, true);
+    const now = Date.now();
+    const row = Object.freeze({
+      ...values,
+      id: defaultId(),
+      revision: 1,
+      createdAt: now,
+      updatedAt: now,
+    });
+    return this.#withStore((store) => store.insert(row));
+  }
+
+  async #firstOf(query: ResolvedQuery): Promise<PortableRow | null> {
+    const rows = await this.#withStore((store) => store.find(query));
+    return rows[0] ?? null;
+  }
+
+  async #updateById(
+    id: string,
+    patch: Record<string, unknown>,
+    expectedRevision: number | undefined,
+  ): Promise<PortableRow> {
+    const changes = normalizeUserValues(this.#definition, patch, false);
+    const outcome = await this.#withStore((store) =>
+      store.updateById({
+        id,
+        changes,
+        expectedRevision,
+        updatedAt: Date.now(),
+      }),
+    );
+    if (outcome.kind === 'updated') return outcome.row;
+    throw new DataError(outcome.kind, `model "${this.#definition.name}" row was ${outcome.kind}`);
+  }
+
+  async #deleteById(id: string): Promise<boolean> {
+    return this.#withStore((store) => store.removeById(id));
+  }
+
+  async #withStore<T>(operation: (store: ModelStore) => Promise<T>): Promise<T> {
+    return this.#lifecycle.withSession(async (session) => operation(await this.#prepare(session)));
+  }
+
+  async #prepare(session: BackendSession): Promise<ModelStore> {
+    if (this.#store) return this.#store;
+    if (this.#preparation) return this.#preparation;
+    const store = session.bindModel(this.#definition);
+    const preparation = store.prepare().then(() => store);
+    this.#preparation = preparation;
+    try {
+      await preparation;
+      this.#store = store;
+      return store;
+    } catch (error) {
+      if (this.#preparation === preparation) this.#preparation = undefined;
+      throw error;
+    }
+  }
+}
+
+/** The only way to obtain a `Model` - `Data#model()` calls this, never `new ModelImpl()` directly,
+ *  so every live instance is provably backed by a real declaration and lifecycle. See
+ *  `MODEL_TOKEN` above for what actually enforces that at runtime. */
+function createModel(definition: NormalizedModelDefinition, lifecycle: DataLifecycle): Model {
+  return new ModelImpl(MODEL_TOKEN, definition, lifecycle);
 }
 
 class Data {
-  readonly #databases = new Map<string, DatabaseEntry>();
-  readonly #models = new Map<string, ModelRegistration>();
-  #contextMounted = false;
+  readonly #config: DataConfig;
+  readonly #lifecycle = new DataLifecycle();
+  readonly #models = new Map<string, Model>();
+  readonly #nativeFacade: SqlNative | MongoNative;
 
-  register(config: DatabaseConfig): this;
-  register(name: string, config: DatabaseConfig): this;
-  register(nameOrConfig: unknown, maybeConfig?: unknown): this {
-    const name = typeof nameOrConfig === 'string' ? nameOrConfig : 'main';
-    const rawConfig = typeof nameOrConfig === 'string' ? maybeConfig : nameOrConfig;
+  constructor(config: DataConfig) {
+    assertValidConfig(config);
+    this.#config = config;
+    this.#nativeFacade =
+      config.dialect === 'mongo'
+        ? new ManagedMongoNative(this.#lifecycle)
+        : new ManagedSqlNative(this.#lifecycle);
+  }
 
-    if (!name) {
-      throw new TypeError('database name must be a non-empty string');
-    }
-    if (this.#databases.has(name)) {
-      throw new Error(`database "${name}" is already registered`);
-    }
+  get state() {
+    return this.#lifecycle.state;
+  }
 
-    const config = validateConfig(rawConfig);
-    this.#databases.set(name, { config, closed: false });
+  async open(): Promise<this> {
+    await this.#lifecycle.open(() => establishSession(this.#config));
     return this;
   }
 
-  // Non-async wrapper: argument errors must throw synchronously, matching Model.ts's contract -
-  // an `async` method would instead turn e.g. `connect(123)` into a *rejected promise*. Actual
-  // connection work is delegated to a private `async` implementation.
-  connect(name?: string): Promise<this> {
-    if (name !== undefined && (typeof name !== 'string' || !name)) {
-      throw new TypeError('database name must be a non-empty string');
-    }
-    return this.#connectImpl(name);
-  }
-
-  async #connectImpl(name?: string): Promise<this> {
-    if (name !== undefined) {
-      await this.#connectOne(name);
-      return this;
-    }
-    for (const registered of this.#databases.keys()) {
-      await this.#connectOne(registered);
-    }
+  async close(): Promise<this> {
+    await this.#lifecycle.close();
     return this;
   }
 
-  async #connectOne(name: string): Promise<Dialect> {
-    const entry = this.#databases.get(name);
-    if (!entry) {
-      throw new DataError('not_connected', `database "${name}" is not registered`);
+  model(name: string, definition: ModelDeclaration): Model {
+    if (this.#models.has(name)) {
+      throw new TypeError(`model "${name}" is already declared on this Data instance`);
     }
-    if (entry.closed) {
-      throw new DataError('not_connected', `database "${name}" is closed`);
-    }
-    if (entry.dialect) {
-      return entry.dialect;
-    }
-    if (entry.connecting) {
-      // Single-flight: join the in-progress attempt rather than starting a second one. Safe to
-      // reach this branch concurrently because everything up to and including assigning
-      // `entry.connecting` below runs synchronously, with no `await` in between - the first
-      // caller of a given tick always wins the race to set it before a second caller can check it.
-      return entry.connecting;
-    }
-    // Narrowed into a local `const` rather than checked on `entry.config` directly: TypeScript
-    // does not carry a narrowing on a property access into a nested closure (the async IIFE
-    // below), only on a local binding.
-    const { config } = entry;
-    if (config.dialect !== 'sqlite') {
-      throw new DataError(
-        'unsupported',
-        `dialect "${config.dialect}" is not implemented yet (Phase 2) - database "${name}"`,
-      );
-    }
-
-    const connecting = (async () => {
-      const dialect = await createSqliteDialect(config);
-      await dialect.connect();
-      return dialect;
-    })();
-    entry.connecting = connecting;
-
-    try {
-      const dialect = await connecting;
-      entry.dialect = dialect;
-      return dialect;
-    } finally {
-      entry.connecting = undefined;
-    }
+    const model = createModel(declareModel(name, definition), this.#lifecycle);
+    this.#models.set(name, model);
+    return model;
   }
 
-  db(name = 'main'): Db {
-    if (typeof name !== 'string' || !name) {
-      throw new TypeError('database name must be a non-empty string');
-    }
-    const getDialect = () => this.#connectOne(name);
-
-    // Non-async wrappers: `sql`/`run`/`transaction` validate their own arguments synchronously
-    // before ever awaiting the (possibly still-connecting) dialect. Parameters keep
-    // `RawHandle`/`Db`'s own declared types (rather than `unknown` + a cast) so the runtime
-    // `typeof`/`Array.isArray` checks below are defensive validation on top of the static type,
-    // not a substitute for it - no `as` needed anywhere in this method.
-    return {
-      raw: {
-        sql<T = unknown>(sql: string, params?: readonly unknown[]): Promise<T[]> {
-          if (typeof sql !== 'string' || !sql) {
-            throw new TypeError('sql must be a non-empty string');
-          }
-          if (params !== undefined && !Array.isArray(params)) {
-            throw new TypeError('params must be an array');
-          }
-          return (async () => (await getDialect()).raw.sql<T>(sql, params))();
-        },
-        run(sql: string, params?: readonly unknown[]): Promise<{ affected: number }> {
-          if (typeof sql !== 'string' || !sql) {
-            throw new TypeError('sql must be a non-empty string');
-          }
-          if (params !== undefined && !Array.isArray(params)) {
-            throw new TypeError('params must be an array');
-          }
-          return (async () => (await getDialect()).raw.run(sql, params))();
-        },
-      },
-      transaction<T>(fn: (tx: RawHandle) => Promise<T>): Promise<T> {
-        if (typeof fn !== 'function') {
-          throw new TypeError('transaction callback must be a function');
-        }
-        return (async () => (await getDialect()).transaction(fn))();
-      },
-    };
+  context(options: { readonly as?: string } = {}) {
+    return createContextStep(this.#config.name, this.#models, options);
   }
 
-  scope(
-    name: string,
-    options: { database?: string; id?: () => string; now?: () => number } = {},
-  ): Scope {
-    if (typeof name !== 'string' || !name) {
-      throw new TypeError('scope name must be a non-empty string');
-    }
-    if (!isPlainObject(options)) {
-      throw new TypeError('scope options must be an object');
-    }
-    const database = options.database ?? 'main';
-    if (typeof database !== 'string' || !database) {
-      throw new TypeError('scope database must be a non-empty string');
-    }
-    if (!this.#databases.has(database)) {
-      throw new TypeError(`database "${database}" is not registered`);
-    }
-    if (options.id !== undefined && typeof options.id !== 'function') {
-      throw new TypeError('scope options.id must be a function');
-    }
-    if (options.now !== undefined && typeof options.now !== 'function') {
-      throw new TypeError('scope options.now must be a function');
-    }
-
-    return new Scope({
-      name,
-      getDialect: () => this.#connectOne(database),
-      registerModel: (modelName, view) => this.#registerModel(name, modelName, view),
-      id: options.id,
-      now: options.now,
-    });
+  /** Returns the lifecycle-owned native facade - stable across calls, but every one of its
+   *  methods independently re-checks the open/closing/closed gate through `DataLifecycle#
+   *  withSession()` on each call (see internal/managedNative.ts). This getter itself still throws
+   *  `DataError('not_connected')` outside `open` - but unlike `raw` below, a reference obtained
+   *  while `open` stays gated after `close()` starts, instead of only the read that produced it. */
+  get native(): SqlNative | MongoNative {
+    this.#lifecycle.requireSession();
+    return this.#nativeFacade;
   }
 
-  #registerModel(scopeName: string, modelName: string, view: ReadOnlyModel): void {
-    const existing = this.#models.get(modelName);
-    if (existing) {
-      throw new Error(
-        `model "${modelName}" is already registered (scope "${existing.scope}") - ` +
-          'context.data keys models by bare name across every scope',
-      );
-    }
-    this.#models.set(modelName, { scope: scopeName, view });
-  }
-
-  close(name?: string): Promise<this> {
-    if (name !== undefined && (typeof name !== 'string' || !name)) {
-      throw new TypeError('database name must be a non-empty string');
-    }
-    return this.#closeImpl(name);
-  }
-
-  async #closeImpl(name?: string): Promise<this> {
-    if (name !== undefined) {
-      await this.#closeOne(name);
-      return this;
-    }
-    for (const registered of this.#databases.keys()) {
-      await this.#closeOne(registered);
-    }
-    return this;
-  }
-
-  closeAll(): Promise<this> {
-    return this.close();
-  }
-
-  async #closeOne(name: string): Promise<void> {
-    const entry = this.#databases.get(name);
-    if (!entry || entry.closed) {
-      return; // idempotent - unregistered or already-closed names are silently no-ops on close
-    }
-    if (entry.closing) {
-      // Single-flight: join the in-progress close instead of racing a second attempt.
-      return entry.closing;
-    }
-
-    const closing = (async () => {
-      let dialect = entry.dialect;
-      if (entry.connecting) {
-        // Consume the in-flight connection attempt's own outcome explicitly instead of a
-        // comment-only `catch {}` that would silently discard it. A rejected attempt never opened
-        // anything, so there is nothing here to close - whoever
-        // originally awaited #connectOne already observed that same rejection. A *fulfilled*
-        // attempt hands back its dialect directly, so this can close it even if `entry.dialect`
-        // itself hasn't been assigned yet (avoiding a race with #connectOne's own assignment,
-        // which runs immediately after the same await).
-        const outcome = await entry.connecting.then(
-          (connected): { ok: true; dialect: Dialect } => ({ ok: true, dialect: connected }),
-          (): { ok: false } => ({ ok: false }),
-        );
-        if (!outcome.ok) {
-          return;
-        }
-        dialect = outcome.dialect;
-      }
-      if (dialect) {
-        await dialect.close();
-        entry.dialect = undefined;
-      }
-    })();
-    entry.closing = closing;
-
-    try {
-      await closing;
-      // Only committed once the dialect has genuinely finished closing: marking `closed` up front
-      // would let a failed close (e.g. rejected because a transaction was in progress) leave the
-      // entry stuck - `closed: true` forever, `entry.dialect` still set, and a second close() call
-      // silently no-op-succeeding on the early return above without ever retrying the real close.
-      entry.closed = true;
-    } finally {
-      entry.closing = undefined;
-    }
-  }
-
-  context(): Step {
-    if (this.#contextMounted) {
-      throw new Error('data.context() has already been mounted once on this Data instance');
-    }
-    this.#contextMounted = true;
-
-    const models = this.#models;
-
-    return function dataContext(this: Context, context: Context) {
-      // `Object.create(null)` rather than `{}`: a model name is only
-      // required to be a non-empty string, so `data.scope('s').model('__proto__', ...)` is a
-      // legal declaration. `view['__proto__'] = ...` on an ordinary object literal doesn't create
-      // an own property named "__proto__" - it reassigns the object's *prototype* instead, which
-      // then makes `context.provide('data', view)` reject `view` outright ("initial must be an
-      // object", since its prototype is no longer `Object.prototype`). A null-prototype object has
-      // no such special-cased setter, so bracket assignment always behaves like a normal property,
-      // for any key.
-      const view: Record<string, ReadOnlyModel> = Object.create(null);
-      models.forEach((registration, modelName) => {
-        view[modelName] = registration.view;
-      });
-      context.provide('data', view);
-      return context.steps.next();
-    };
+  get raw(): unknown {
+    return this.#lifecycle.requireSession().raw;
   }
 }
 
 export default Data;
-
-export { Data };
+export type { ModelDeclaration };

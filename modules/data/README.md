@@ -1,316 +1,276 @@
-# Data Module
+# Data module
 
-> **Status**: Phase 1 implemented and shipping (sqlite dialect end-to-end - channel 1, channel 2,
-> `connect()`/`close()`, `DataError`, drift check, request-time injection; see
-> `docs.local/V0907-data-phase1-implementation-recap.md` for the implementation record and
-> `docs.local/P0906-data-permission-module-design.md` for the original design). postgres/mongo
-> (Phase 2) are declaration-only today - `register()` accepts their config shape, but
-> `connect()`/any use throws `DataError('unsupported')` and no driver is ever imported. Sections
-> below describe the full target API; anything Phase-2-only is called out explicitly.
+`modules/data` gives an application a `Data` instance: one configured backend resource
+(SQLite, PostgreSQL, and MongoDB today) with an explicit, awaitable `open()`/`close()` lifecycle,
+synchronous model declarations, and a managed-native + raw-driver escape hatch. Construction never
+performs I/O - only `open()` does.
 
-A generic data-access layer for bakery.js. It lets framework modules (permission is the first
-consumer) and application steps/handlers read and write **sqlite (default), postgres or mongodb**
-through one uniform API, while keeping an escape hatch to each database's native capabilities.
+The SQLite adapter needs no driver at all (`bun:sqlite` ships with Bun); PostgreSQL and MongoDB
+load their driver through a dynamic `import()`, so a consumer installs only the one it uses.
 
-Principles:
+## Design goals
 
-- **Document-shaped models**: string `id`, scalar + JSON fields, relations expressed as embedded
-  id arrays. No cross-database JOIN, no cross-entity transactions, no migration framework.
-- **Two channels**:
-  - Channel 1 — a thin, ORM-like uniform CRUD layer (permission module uses only this).
-  - Channel 2 — native access (raw SQL / raw collection) on the same connection, for when the
-    wrapper cannot express what you need.
-- **KISS**: whitelisted filters, no query-builder chain, no include/populate, no hidden ORM.
+- **One `Data` instance = one backend resource.** Not a registry of connections.
+- **Explicit lifecycle.** No automatic or lazy connection; `open()`/`close()` are the only ways in
+  and out.
+- **A portable model contract.** Declarations look the same across backends; each adapter is
+  responsible for making that contract real on its own driver.
+- **Managed native + a final raw escape hatch**, for when the portable contract cannot express
+  what you need.
+- **Adapters are vertical slices.** Each backend owns its driver, schema inspection, and codec; no
+  shared "generic SQL" layer is built ahead of a second relational adapter actually needing one.
 
-## Quick start
+## PostgreSQL
 
-```ts
-import Bakery from '#bakery';
-import { Data } from '#modules/data';
-import { Router } from '#modules';
-import { Permission } from '#modules/permission';
+Install the optional driver in the consuming application:
 
-const data = new Data();
-
-// 1. Register a database (default name 'main'; sqlite is the zero-dependency default)
-data.register({ dialect: 'sqlite', file: ':memory:' });
-// data.register({ dialect: 'sqlite', file: './var/bakery.sqlite' });
-// data.register('reporting', { dialect: 'postgres', url: process.env.PG_URL });
-
-// 2. Declare document-shaped models under a namespace scope (bind which database: default 'main')
-const perm = data.scope('permission', { database: 'main' });
-const userModel = perm.model('user', {
-  fields: { userId: 'string', name: 'string?', roles: ['string'] },
-  indexes: [{ fields: ['userId'], unique: true }],
-});
-
-// 3. Use channel 1 anywhere (module code at boot, or request-time via context.data)
-await userModel.create({ userId: 'lane', roles: ['r_admin'] });
-const lane = await userModel.findOne({ where: { userId: 'lane' } });
-const { affected, row } = await userModel.update(
-  { where: { id: lane.id, revision: lane.revision } },
-  { roles: ['r_viewer'] },
-);
-
-// 4. Mount into the request pipeline (context.data read-only model view)
-bakery.addSteps(data.context());
-bakery.addSteps(router.routing());
-
-await data.close(); // tests / graceful shutdown
+```sh
+bun add pg
 ```
 
-## Registering databases
+```js
+const data = new Data({ name: 'events', dialect: 'postgres', url: process.env.DATABASE_URL });
+```
 
-`Data.register(name?, config)` is **pure declaration** — synchronous, does not connect and does
-not import any driver. Connections are opened lazily on first use, or eagerly with
-`await data.connect()`. `close()` / `closeAll()` close connections (required for tests and
-graceful shutdown). Registering without a name registers `'main'`.
+`pg` is dynamically imported, so SQLite consumers do not need it. A missing driver makes `open()`
+fail with the installation command. PostgreSQL schemas are verified on first model use; incompatible
+existing tables are rejected as `schema_drift` and are never migrated automatically. Portable `startsWith`
+uses ASCII-only case-insensitive matching; non-ASCII case folding is not promised. Portable rows are frozen,
+and `orderBy` places nulls first for ascending order and last for descending order.
 
-The config is a discriminated union per dialect, with an `options` bag that is **passed through
-verbatim to the official driver** — the framework never re-implements driver-specific options
-(connection pools, TLS, Atlas cluster settings, ...).
+Run the PostgreSQL walkthrough directly (requires a reachable server - see the demo's own error
+message for a `docker run` command):
 
-```ts
-// sqlite (default) — zero external dependency
-data.register({ dialect: 'sqlite', file: ':memory:' });       // or a file path
-data.register({ dialect: 'sqlite', file: './var/bakery.sqlite' });
+```bash
+bun demos/16.data/postgres.js
+```
 
-// postgres — simple URI
-data.register('reporting', { dialect: 'postgres', url: process.env.PG_URL });
+## MongoDB
 
-// mongo — simple URI
-data.register('main', { dialect: 'mongo', url: 'mongodb://127.0.0.1:27017', database: 'bakery' });
+Install the optional driver in the consuming application:
 
-// complex/cloud setups — options are forwarded to the driver untouched
-data.register('main', {
+```sh
+bun add mongodb
+```
+
+```js
+const data = new Data({
+  name: 'events',
   dialect: 'mongo',
-  url: 'mongodb+srv://user:pw@cluster0.abc.mongodb.net/?retryWrites=true&w=majority',
-  database: 'bakery',
-  options: { maxPoolSize: 50, serverSelectionTimeoutMS: 5000, appName: 'bakery' },
-});
-data.register('analytics', {
-  dialect: 'postgres',
-  url: process.env.ANALYTICS_PG_URL,
-  options: { max: 20, ssl: true },
+  url: process.env.MONGO_URL,
+  database: 'app',
 });
 ```
 
-Drivers are loaded with dynamic `import()` only when a dialect is registered, and are injectable:
+`mongodb` is dynamically imported, so SQLite/PostgreSQL consumers do not need it. A missing driver
+makes `open()` fail with the installation command (`bun add mongodb`). MongoDB has no column/table
+catalog to verify a declaration against, so schema verification instead keeps a self-described
+snapshot of the last-accepted declaration in one metadata collection (`__data_schema`) per
+database, compared on every `prepare()`; declared indexes (including uniqueness) are additionally
+cross-checked against MongoDB's own live `listIndexes()` catalog, independent of that metadata -
+dropping or altering a real index without touching the metadata still fails verification as
+`schema_drift`. As long as that metadata document survives, neither check ever migrates or repairs
+anything itself - a mismatch is reported, not fixed. That protection has exactly one hole, and it is
+not a repair path: MongoDB has no live column catalog, so if the metadata document is ever lost or
+deleted by hand, the next `prepare()` cannot tell "never prepared" from "record of a prior
+preparation is gone", treats it as first use, and silently accepts the new declaration as the fresh
+baseline - (re-)creating any index the declaration calls for, including one that was actually
+dropped as real drift. Losing metadata therefore *does* make a dropped index reappear, but only as a
+side effect of forgetting drift ever existed, not as an intentional guarantee. Do not delete
+`__data_schema` documents by hand. The framework-owned `id` is a plain string stored as
+MongoDB's own `_id` (never exposed as an `ObjectId`), and `updateById()` uses a single atomic
+`findOneAndUpdate` - never a separate read followed by a write. That atomicity is proven under
+genuine two-connection dispatch, not two `Promise`s racing on one event loop - but unlike the
+SQLite/PostgreSQL adapters' own race tests, this adapter does not claim server-side physical overlap
+(an observable lock-wait window): a standalone MongoDB instance has no replica set, so
+`session.startTransaction()` - the only way to manufacture such a window artificially - is
+unavailable, and a single atomic `findOneAndUpdate` leaves no read-then-write window to hold open in
+the first place. What this adapter's own race test proves is narrower, and still real: under two
+independent connections dispatched concurrently, the atomic CAS's *sequential outcome* is correct
+(one write wins, the other sees `conflict`, the loser's data is left untouched) - not physical
+overlap itself. Physical overlap evidence for this feature comes from the SQLite/PostgreSQL
+adapters (see `tests/modules/data/mongo-adapter.test.js` for the full argument and its negative
+control).
 
-| dialect | driver | notes |
-| --- | --- | --- |
-| `sqlite` | `bun:sqlite` `Database` | built-in, sync driver wrapped to an async API; **dynamic import** keeps the module loadable outside Bun (vitest) |
-| `postgres` | `Bun.SQL` | official, zero dependency, async with pool; alternative drivers can be injected |
-| `mongo` | official `mongodb` driver | works on Bun per official guidance; injectable |
+This adapter pins the same three portable semantics the SQLite and PostgreSQL adapters do:
 
-**Naming / storage mapping**: scope `permission` + model `user` →
-table `permission_user` (sqlite/postgres) / collection `permission.user` (mongo).
-Override with `model('user', { ..., table: 'legacy_users' })` when taking over existing data.
+- Portable `startsWith` uses ASCII-only case-insensitive matching; non-ASCII case folding is not
+  promised.
+- `orderBy` places nulls first for ascending order and last for descending order.
+- Portable rows are frozen.
 
-## Models
+Run the MongoDB walkthrough directly (requires a reachable server - see the demo's own error
+message for a `docker run` command):
+
+```bash
+bun demos/16.data/mongo.js
+```
+
+## Current status
+
+Available now:
+
+- `new Data(config)` - synchronous, zero I/O. `config` is `{ name, dialect: 'sqlite', file? }` for
+  SQLite (`file` defaults to `:memory:`), `{ name, dialect: 'postgres', url, options? }` for
+  PostgreSQL (see "PostgreSQL" above), or `{ name, dialect: 'mongo', url, database, options? }` for
+  MongoDB (see "MongoDB" above).
+- `await data.open()` - establishes the backend session.
+- `await data.close()` - idempotent, and terminal: a closed `Data` instance cannot be reopened.
+  Always available, including while an `open()` call is still in flight.
+- `data.model(name, definition)` - synchronous, zero I/O, callable before or after `open()`. It
+  returns one public `Model` handle. A model name may be declared once per `Data` instance; a
+  duplicate (even identical) declaration throws synchronously. The handle binds and prepares its
+  store on its first command, so a command before `open()` rejects with `not_connected`.
+- `data.context({ as? })` - returns a Step that injects frozen, command-only model views. Its
+  default key is `data.name`; `as` selects another safe, non-reserved key. A key already present on
+  a request context is rejected rather than silently replaced.
+- `data.native` / `data.raw` - available only after `open()`; throw `DataError('not_connected')`
+  before open, after close, or during open/close in progress. Reading `data.native` returns a
+  stable, lifecycle-owned facade whose methods each re-check that same gate on every call - a
+  reference read while `open` is rejected just like a fresh read would be once `close()` starts,
+  instead of only the read that produced it staying gated. For SQLite, `data.raw` is the
+  `bun:sqlite` `Database` instance - the final, read-only escape hatch; callers must not close it
+  or otherwise invalidate `Data`-managed connection state.
+- `data.native.query(sql, params?)` / `data.native.run(sql, params?)` (SQLite) - execute arbitrary
+  SQL against the same connection and the same single transaction coordinator model writes use
+  (see "Internal SQLite transaction sharing" below). Top-level statements are queued with explicit
+  transactions but run in SQLite **autocommit** mode: they do not start `BEGIN`, so legal native
+  statements such as `await data.native.run('VACUUM')` work. `sql` must be a non-empty string and
+  `params`, if given, an array of bindable values (`string | number | boolean | bigint | null |
+  Uint8Array`); either mistake throws synchronously, before any driver call. `query()` returns rows
+  exactly as the driver produced them - plain `Record<string, unknown>`, **not** a model-decoded row
+  - since native SQL is arbitrary and unmodeled (a `boolean` field comes back as SQLite's own `0`/`1`,
+  for example). `run()` returns nothing. Both map driver failures the same way model writes do - see
+  "Error semantics" below.
+- `data.native.transaction(fn)` (SQLite) - runs `fn` in one real transaction. `fn` receives its own
+  `tx` (the same `query`/`run`/`transaction` shape) bound to that transaction; use `tx`, not the
+  outer `data.native`, for statements that must land inside it. The transaction commits only after
+  `fn`'s returned promise settles; any rejection - including one thrown after an `await` - rolls
+  the whole transaction back. When ROLLBACK cleanup succeeds, `fn`'s own error is rethrown
+  **unchanged** (never swallowed or rewritten to a `DataError`); if ROLLBACK cleanup itself fails,
+  the transaction instead rejects with its normalized `DataError`, preserving the driver error as
+  `cause`. `tx` becomes stale the instant the transaction settles - any further
+  `query()`, `run()`, or `transaction()` call on a `tx` reference kept past that point throws
+  `DataError('invalid_data')`. Nesting - a
+  second `transaction()` call made from inside `fn`, whether through `tx` or by reaching back into
+  `data.native` - is rejected the same way a nested model write is (`DataError('invalid_data')`,
+  "nested SQLite transactions are not supported"); SQLite has one writer per connection, so a
+  second transaction cannot open until the first commits.
+
+### Internal SQLite transaction sharing
+
+`data.native`'s SQLite implementation and the internal model-write path share the exact same
+per-session transaction coordinator - there is deliberately no second one. A `native.query()`/
+`run()`/`transaction()` call queues behind whatever transaction (native or model-write) is
+currently open on that connection instead of racing it; SQLite only ever has one writer per
+connection, so this is what lets native SQL and model writes interleave safely.
+
+### Error semantics for managed native SQL
+
+`native.query/run/transaction` normalize SQLite driver failures through the same mapping model
+writes use, and do so at the same point regardless of which of the three methods (or `tx` inside a
+transaction) touched the driver - the same bad SQL always produces the same `DataError` code no
+matter which entry point ran it:
+
+- A lock held by another connection (`SQLITE_BUSY`/`SQLITE_LOCKED`) maps to `DataError('busy')`.
+- A unique/primary-key constraint violation maps to `DataError('unique_violation')`.
+- Anything else the driver rejects - including a plain syntax error, which SQLite reports with no
+  `code` at all - maps to `DataError('invalid_data')` with the original error as `cause`.
+- A non-driver error (a synchronous validation `TypeError`, a stale-handle `DataError`, or `fn`'s
+  own thrown error inside `transaction()`) is never touched by this mapping and reaches the caller
+  exactly as thrown when ROLLBACK cleanup succeeds. If ROLLBACK cleanup fails, its normalized
+  `DataError` takes precedence and preserves the driver error as `cause`.
+
+Not implemented yet:
+
+- Observability: `native` calls do not emit metadata-only observation events yet (see
+  `internal/ports.ts`'s `Observer` placeholder) - this is deferred, broader Bakery lifecycle and
+  observability work, not something this increment wires up.
+- A host-driven, awaitable close callback (e.g. `open({ closeWith })` registering `Data#close`
+  with a Bakery instance so a shutting-down Bakery can await it before exiting). This needs a
+  Bakery-side lifecycle API - an awaitable close-callback registry - that does not exist yet;
+  Bakery's own broader lifecycle and observability API is tracked as follow-up work. Until that
+  API lands, `Data` only supports manual `await data.close()`.
+
+## Usage
 
 ```ts
-const scope = data.scope('myModule', { database: 'main' }); // namespace prefix + database binding
-const books = scope.model('book', {
-  fields: {
-    title: 'string',
-    price: 'number',
-    active: 'boolean',
-    meta: 'json',          // nested object / arbitrary JSON
-    tags: ['string'],      // embedded id/string array (relations live here)
-  },
-  indexes: [{ fields: ['title'], unique: true }, { fields: ['active'] }],
+import Data, { DataError } from '#modules/data';
+
+const data = new Data({ name: 'demo', dialect: 'sqlite', file: ':memory:' });
+const posts = data.model('post', { fields: { title: 'string', published: 'boolean' } });
+
+await data.open();
+
+const created = await posts.create({ title: 'Hello', published: false });
+await posts.findById(created.id);
+await posts.findOne({ where: { title: 'Hello' } });
+await posts.findMany({ where: { published: false }, orderBy: { createdAt: 'desc' }, limit: 20 });
+await posts.count({ where: { published: false } });
+await posts.exists({ where: { title: 'Hello' } });
+await posts.updateById(created.id, { published: true }, { revision: created.revision });
+await posts.deleteById(created.id);
+
+await data.close(); // idempotent
+```
+
+`create`, `findById`, `findOne`, `findMany`, `updateById`, and `deleteById` are all async. Every
+created row has framework-owned `id`, `revision` (initially `1`), `createdAt`, and `updatedAt`.
+Timestamps are epoch milliseconds. `id` uses UUIDv7 where Bun provides it, or a lexically
+time-ordered timestamp plus a random UUID fallback. Applications may not supply or patch system
+fields. Declared values are strict: strings, finite numbers, booleans, JSON values, string arrays,
+and nullable `null` are accepted; unknown fields, inherited/non-plain inputs, `undefined`,
+functions, symbols, BigInts, non-finite numbers, and circular JSON values reject with `invalid_data`.
+A JSON or string-array value may not contain a sparse hole (e.g. `new Array(1)`, or setting only
+index `2`) - every index must be an own property, or the field rejects with `invalid_data`.
+
+**Nullable means "may be explicitly `null`," not "optional."** `'string?'` only widens what a
+present value may be; it never excuses omitting the field. `create()` rejects a missing nullable
+field with `invalid_data: missing required field "..."` exactly like a missing non-nullable one -
+write `field: null` to store an absent value. This is deliberate: every backend (SQLite,
+PostgreSQL, and MongoDB) stores the same complete row shape, so a nullable field is never
+present-with-null on one backend and simply absent on another.
+
+```ts
+bakery.add(data.context());
+bakery.add(async (context) => {
+  await context.demo.post.findMany({ where: { published: true } });
 });
 ```
 
-- Field types (v1): `'string' | 'number' | 'boolean' | 'json' | ['string']`; optional via `?`
-  suffix (`'string?'`). Row types are inferred from the field declaration (mapped types; no `as`).
-- Every model has an auto-generated sortable string `id` and a `revision` counter maintained by
-  the framework (incremented automatically on a successful optimistic write).
-- Startup: tables/collections and indexes are created if missing (`CREATE TABLE IF NOT EXISTS`,
-  `CREATE INDEX IF NOT EXISTS`, mongo `createIndexes`), then a **read-only drift check** warns or
-  throws when the stored schema no longer matches the model (no migration/diff framework).
+The context view uses declared model names directly (`context.demo.post`), is frozen, and exposes
+only the eight Model commands (`create`, `findById`, `findOne`, `findMany`, `count`, `exists`,
+`updateById`, `deleteById`). It never contains `native` or `raw`; duplicate or framework-owned keys
+are errors.
 
-## Channel 1 — uniform CRUD
+This follows the same walkthrough as `demos/16.data/index.js` - run it directly:
 
-| method | semantics |
-| --- | --- |
-| `findById(id)` | `Row \| null` (null when missing, never throws) |
-| `findOne({ where })` | first match or `null` |
-| `findMany({ where?, orderBy?, limit?, offset? })` | array |
-| `count({ where? })` / `exists({ where? })` | number / boolean (don't use `count` as exists) |
-| `create(data)` | returns the full row (generated `id`/`revision`) |
-| `createMany([...])` | seeding / import |
-| `update({ where }, patch)` | returns `{ affected, row? }`; **whole-field replacement** for array/JSON fields |
-| `updateById(id, patch, options?)` | convenience; pass `options.revision` for optimistic locking |
-| `delete({ where })` / `deleteById(id)` | affected count |
-
-```ts
-await books.findById('bk_1');
-await books.findMany({
-  where: { tags: { has: 'ts_fiction' }, active: true },
-  orderBy: { createdAt: 'desc', id: 'asc' },
-  limit: 20,
-  offset: 0,
-});
-await books.findMany({ where: { title: { startsWith: 'The ' } } }); // prefix search
+```bash
+bun demos/16.data/index.js
 ```
 
-### Filter (where) — whitelist DSL
+### Error semantics
 
-Only these shapes (v1), translated per dialect behind the scenes:
+- Calling `data.native`/`data.raw` before `open()`, after `close()`, or while an `open()`/`close()`
+  call is in flight throws `DataError` with `code: 'not_connected'`.
+- Calling `open()` a second time (from any state other than freshly constructed) throws a plain
+  `Error`, not `DataError` - it is a sequencing mistake in how the caller drives the lifecycle, not
+  an operation that failed for lack of a connection.
+- `close()` never throws for being called more than once; it is safe to call defensively (e.g. in a
+  `finally` block) even if `open()` was never called.
+- Declaring a duplicate model name throws `TypeError` synchronously, from `data.model()` itself.
+- A malformed command argument - a bad `id`, `patch`/`options` shape, or a `where`/`orderBy`/
+  `limit`/`offset` mistake (unknown field, wrong operator, mistyped value, an out-of-range `limit`,
+  a negative `offset`, ...) - throws `TypeError` synchronously, before any Promise is created:
+  `findMany`/`findOne`/`findById` resolve the whole query DSL up front, against the model's already
+  in-memory field declarations, so there is nothing left to await before judging it. `limit`
+  defaults to `50` and must be between `1` and `200`; `offset` must be a non-negative integer.
+- Invalid Model *data* - a create/update payload's field values - rejects with
+  `DataError('invalid_data')` from the async I/O path, since that is judged against what a backend
+  ultimately stores. `updateById()` rejects missing rows with `not_found`, and an unsuccessful
+  expected revision with `conflict`; `deleteById()` instead returns `false` for an absent row.
 
-| shape | meaning | sqlite / postgres | mongo |
-| --- | --- | --- | --- |
-| `{ field: value }` | equality | `WHERE field = ?` | `{ field: value }` |
-| `{ field: { in: [...] } }` | scalar in set | `WHERE field IN (…)` | `{ field: { $in: […] } }` |
-| `{ arr: { has: value } }` | array contains | `json_each` (sqlite) / jsonb operator (pg) | native array match |
-| `{ str: { startsWith: p } }` | prefix | `LIKE p || '%'` (bound) | anchored prefix regex |
+### Internal SQLite where semantics
 
-No `$or` / `$gt` / `$like`, no chainable builder, no `include`/`populate` slots. To fetch related
-rows, read the embedded id array then `findMany({ where: { id: { in: [...] } } })` and assemble in
-application code.
-
-### Ordering, time, errors
-
-- `orderBy` is an object `{ createdAt: 'desc', id: 'asc' }` (stable, extensible); default ordering
-  is by `id` ascending.
-- Timestamps are unified as **epoch milliseconds numbers**.
-- Errors are normalized to `DataError extends Error { code, cause }`. The v1 code set: `unique_violation`,
-  `conflict`, `not_found`, `not_connected`, `unsupported`, `schema_drift`, `invalid_data` (a value
-  read back from storage no longer matches its field's declared type or, for a JSON/array field,
-  isn't valid JSON at all - only reachable if the channel-2 raw escape hatch wrote something
-  channel 1 itself never would), `busy` (another connection or transaction holds a conflicting
-  lock on the same database - sqlite's `SQLITE_BUSY`/`SQLITE_LOCKED`; distinct from `conflict`,
-  which is an optimistic-lock revision mismatch, not lock contention - "try again later" vs. "your
-  data is stale") — the three databases report failures very differently; this is where they
-  converge.
-
-## Channel 2 — native access
-
-Grab a strongly-typed handle per dialect with `data.db(name)`; raw access is **not** exposed on
-`scope` or `context.data` (keeps "framework modules use channel 1" a type-level constraint).
-
-```ts
-const db = data.db('reporting'); // Db<'postgres'> — per-dialect types, never a union
-
-const rows = await db.raw.sql<{ day: string; total: number }>(
-  'select date_trunc($1, created_at) as day, sum(amount) as total from orders group by 1',
-  ['day'],
-);
-const { affected } = await db.raw.run('update books set price = ? where id = ?', [9.9, 'bk_1']);
-
-await db.transaction(async (tx) => {
-  // native statements only; transactions belong to channel 2
-});
-```
-
-Rules: raw queries use value-bound parameters only (no string concatenation); results keep the
-driver's raw types (annotate with `raw<T>`); for mongo the handle exposes
-`db.raw.collection(name)` / `db.raw.aggregate(...)`.
-
-## Request-time injection
-
-```ts
-bakery.addSteps(data.context()); // context.provide('data', { read-only model view })
-```
-
-Steps read `context.data.<model>` (snapshot semantics: re-read after `await next()`). The write
-handle stays with the data module. Types are declared via module augmentation on the context
-types. Mounting twice gives a readable error.
-
-## How SQL and NoSQL differences are flattened (under the hood)
-
-Each backend implements one small `Dialect` interface; everything above is a thin translation on
-top. The wrapper never pretends the databases share a query language.
-
-```ts
-interface Dialect {
-  connect(): Promise<void>;
-  ensureModel(model: ModelDef): Promise<void>; // CREATE TABLE/INDEX IF NOT EXISTS · createIndexes · drift check (before indexes)
-  select(model: ModelDef, q: Query): Promise<Row[]>;
-  count(model: ModelDef, where: Where): Promise<number>;   // COUNT(*) - avoids loading matching rows just to read .length
-  exists(model: ModelDef, where: Where): Promise<boolean>; // SELECT 1 ... LIMIT 1
-  insert(model: ModelDef, row: Row): Promise<Row>;               // INSERT … RETURNING · insertOne
-  insertMany(model: ModelDef, rows: Row[]): Promise<Row[]>;      // one atomic batch insert (own transaction)
-  patch(model: ModelDef, where: Where, patch: Row): Promise<{ affected: number; row?: Row }>; // UPDATE … RETURNING * (row only when affected === 1)
-  // Atomic optimistic-lock decision for updateById(): a guarded UPDATE and, only if it matched
-  // nothing, the conflict-vs-not-found existence check happen as one dialect call with no `await`
-  // between them - two separate awaited calls would leave a window for a concurrent write to land
-  // and turn a real conflict into a false not_found.
-  patchById(model: ModelDef, id: string, revision: number | undefined, patch: Row):
-    Promise<{ status: 'updated'; row: Row } | { status: 'conflict' } | { status: 'not_found' }>;
-  remove(model: ModelDef, where: Where): Promise<number>;
-  close(): Promise<void>;
-}
-```
-
-`count`/`exists`/`insertMany`/`patchById` were added after this table was first drafted - channel
-1's `Model` needed real dialect-level primitives for them rather than composing `select()`/
-`patch()` + a second read, both for performance (`count()` no longer loads every matching row) and
-correctness (composing two separate `await`ed dialect calls for the optimistic-lock path left a
-race window for a concurrent write - see the implementation recap's codex-review-round-2 section
-for the concrete repro).
-
-| concern | sqlite / postgres | mongo |
-| --- | --- | --- |
-| storage layout | one table per model; scalars → columns, arrays/JSON → JSON text / jsonb | one collection per model; document per row |
-| identity | `id TEXT PRIMARY KEY` | `_id` stored as string (never ObjectId) |
-| optimistic lock | `UPDATE … WHERE id=? AND revision=?` then `revision = revision + 1` | `updateOne` with revision filter + `$inc` |
-| "array contains" | `EXISTS(SELECT 1 FROM json_each(col) WHERE value = ?)` / jsonb `@>` | `{ arr: value }` multikey match |
-| write atomicity | single statement | single document |
-| failure shapes | normalized to `DataError.code` | same |
-
-Everything that cannot be expressed uniformly stays out of channel 1 (joins, aggregations,
-cross-entity transactions) and is reachable through channel 2 — the "degrade per query" rule
-mirrors mainstream practice (Prisma `$queryRaw`, Kysely `sql`, Mongoose `collection`).
-
-## Project layout & tests
-
-```
-modules/data/
-  Data.ts  Scope.ts  Model.ts
-  dialects/sqlite.ts            // postgres/mongo dialects are Phase 2 - not implemented yet
-  errors.ts  fields.ts  query.ts  id.ts  types.ts  index.ts
-tests/modules/data/
-  suite.js         // runDialectSuite: the shared, dialect-agnostic channel-1/lifecycle contract
-  dialect.test.js  // drives the suite per dialect + supplies sqlite's `nativeFixtures`
-  types.test.ts    // expectTypeOf compile-time contract checks (`.ts`, not `.js` - see below)
-```
-
-This module's own tests run under **`bun test tests/modules/data`**, not the rest of the repo's
-`vitest` suite (`vitest.config.js` excludes this directory from both collection and coverage) -
-the full repo-wide migration to `bun:test` is a separate, not-yet-started effort tracked
-independently of this module. `types.test.ts` is `.test.ts` rather than the repo's usual
-`*.test.js` because `expectTypeOf<T>()`'s generic call syntax (`<T>`) only parses under a
-TypeScript grammar.
-
-`runDialectSuite(dialectName, makeConfig, options)` is the single source of truth for channel-1/
-lifecycle behavior, written to be dialect-agnostic: it only ever calls the public `Data`/`Scope`/
-`Model` API, never dialect-specific SQL. Tests that inherently need native/raw access - channel 2
-itself, `PRAGMA`-style storage introspection, deliberately drifting or corrupting a table, a
-`CHECK` constraint channel 1 has no knowledge of - are grouped separately and only run when the
-caller supplies a `nativeFixtures` implementation (`dialect.test.js` supplies sqlite's). A future
-Phase 2 postgres/mongo run either supplies its own native-syntax fixtures object of the same
-shape, or leaves that group skipped, without touching a single assertion in the dialect-agnostic
-groups. sqlite always runs; postgres/mongo are registered with `skip: true` until their `Dialect`
-exists (Phase 2) - the flag is a hardcoded boolean, not an environment-variable check, so an
-unrelated `PG_URL`/`MONGO_URL` in the environment can never accidentally enable a suite there is no
-dialect to satisfy yet.
-
-Error layering follows the repo: argument errors → `TypeError` (validate up front, and thrown
-*synchronously* even from an otherwise-async method - see `Model.ts`/`Data.ts`'s file headers for
-why each public method is declared without `async`), runtime failures → `DataError`, non-fatal
-issues → `console.warn`. Mapping `DataError` to an HTTP error is the consumer's job (a helper may
-be provided); `modules/data` never imports the HTTP error module.
-
-## Status / roadmap
-
-| phase | scope | status |
-| --- | --- | --- |
-| Phase 1 | sqlite dialect end-to-end (channel 1 + raw + connect/close + DataError + drift check) + suite + demo | done |
-| Phase 2 | postgres (`Bun.SQL`) and mongo adapters + 3-dialect compliance suite | not started |
-| Phase 3 | permission module on channel 1 (dogfood) | not started |
-| Phase 4 | session integration, exports (`modules/index.ts`), demos, docs.local retrospective | not started |
-
-Design decisions and open items: `docs.local/P0906-data-permission-module-design.md`.
+The internal SQLite store treats `{ in: [] }` as a predicate matching zero rows. Unknown field
+names, including inherited names such as `toString`, are invalid data rather than empty queries.

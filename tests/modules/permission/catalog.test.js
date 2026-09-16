@@ -3,17 +3,17 @@
 
 import { describe, expect, spyOn, test } from 'bun:test';
 
-import Model from '#modules/data/Model';
 import { normalizeEndpointKey } from '#modules/permission';
 
 import {
   createCatalog,
   createCheckContext,
   createPermissionFixture,
+  interceptData,
 } from './permission.fixture.js';
 
 describe('module "permission" - catalog', () => {
-  const { createPermission } = createPermissionFixture();
+  const { createOpenPermission, createPermission } = createPermissionFixture();
 
   test('normalizes router parameter paths', () => {
     expect(normalizeEndpointKey('get', '/admin//users/:userId/')).toBe('GET:/admin/users/:param');
@@ -36,7 +36,7 @@ describe('module "permission" - catalog', () => {
 
   test('warns once per endpoint key per window while denying every request', async () => {
     let clock = 0;
-    const permission = createPermission({ now: () => clock, catalogWarnWindowMs: 1000 });
+    const permission = await createOpenPermission({ now: () => clock, catalogWarnWindowMs: 1000 });
     permission.refreshCatalog(createCatalog('GET:/known'));
     const warn = spyOn(console, 'warn').mockImplementation(() => {});
     const unknown = () => createCheckContext('/unknown').context;
@@ -61,88 +61,95 @@ describe('module "permission" - catalog', () => {
       warn.mockRestore();
     }
   });
-
   test('serves repeated public checks within one TTL from cache: one read, zero epoch reads', async () => {
     let clock = 0;
-    const permission = createPermission({ now: () => clock, cacheTtl: 1000 });
-    await permission.createNode({ name: 'public', apis: ['GET:/open'] });
-    permission.refreshCatalog(createCatalog('GET:/open'));
-
     let publicReads = 0;
     let epochReads = 0;
-    const original = Model.prototype.findOne;
-    const spy = spyOn(Model.prototype, 'findOne').mockImplementation(function (query) {
-      if (query?.where?.name === 'public') publicReads += 1;
-      if (query?.where?.name === 'authzEpoch') epochReads += 1;
-      return original.call(this, query);
-    });
-    try {
-      for (let attempt = 0; attempt < 5; attempt += 1) {
-        const { context, reached } = createCheckContext('/open');
-        await permission.check({ read: () => undefined })(context);
-        expect(reached()).toBe(true);
-      }
-      expect(publicReads).toBe(1);
-      expect(epochReads).toBe(0);
-      clock += 2000; // TTL elapsed - the set is read again
-      await permission.check({ read: () => undefined })(createCheckContext('/open').context);
-      expect(publicReads).toBe(2);
-      expect(epochReads).toBe(0);
-    } finally {
-      spy.mockRestore();
+    const permission = await createOpenPermission({ now: () => clock, cacheTtl: 1000 }, (data) =>
+      interceptData(data, {
+        node: {
+          findOne: (original, query) => {
+            if (query?.where?.name === 'public') publicReads += 1;
+            return original(query);
+          },
+        },
+        state: {
+          findOne: (original, query) => {
+            if (query?.where?.name === 'authzEpoch') epochReads += 1;
+            return original(query);
+          },
+        },
+      }),
+    );
+    await permission.createNode({ name: 'public', apis: ['GET:/open'] });
+    permission.refreshCatalog(createCatalog('GET:/open'));
+    publicReads = 0;
+    epochReads = 0; // the createNode above advances the epoch; this test measures the checks
+
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      const { context, reached } = createCheckContext('/open');
+      await permission.check({ read: () => undefined })(context);
+      expect(reached()).toBe(true);
     }
+    expect(publicReads).toBe(1);
+    expect(epochReads).toBe(0);
+    clock += 2000; // TTL elapsed - the set is read again
+    await permission.check({ read: () => undefined })(createCheckContext('/open').context);
+    expect(publicReads).toBe(2);
+    expect(epochReads).toBe(0);
   });
 
   test('invalidates the public API cache after an authorization write', async () => {
     const clock = 0;
-    const permission = createPermission({ now: () => clock, cacheTtl: 5000 });
+    let publicReads = 0;
+    const permission = await createOpenPermission({ now: () => clock, cacheTtl: 5000 }, (data) =>
+      interceptData(data, {
+        node: {
+          findOne: (original, query) => {
+            if (query?.where?.name === 'public') publicReads += 1;
+            return original(query);
+          },
+        },
+      }),
+    );
     const publicNode = await permission.createNode({ name: 'public', apis: ['GET:/one'] });
     permission.refreshCatalog(createCatalog('GET:/one', 'GET:/two'));
     await permission.check({ read: () => undefined })(createCheckContext('/one').context);
+    publicReads = 0; // the warm-up read above is setup, not what this test measures
 
-    let publicReads = 0;
-    const original = Model.prototype.findOne;
-    const spy = spyOn(Model.prototype, 'findOne').mockImplementation(function (query) {
-      if (query?.where?.name === 'public') publicReads += 1;
-      return original.call(this, query);
-    });
-    try {
-      await permission.setNodeApis(publicNode.id, ['GET:/two']);
-      await expect(
-        permission.check({ read: () => undefined })(createCheckContext('/one').context),
-      ).rejects.toMatchObject({ status: 403 });
-      expect(publicReads).toBe(1); // the write forced a re-read
-      const { context, reached } = createCheckContext('/two');
-      await permission.check({ read: () => undefined })(context);
-      expect(reached()).toBe(true);
-      expect(publicReads).toBe(1); // and the refreshed set is cached again
-    } finally {
-      spy.mockRestore();
-    }
+    await permission.setNodeApis(publicNode.id, ['GET:/two']);
+    await expect(
+      permission.check({ read: () => undefined })(createCheckContext('/one').context),
+    ).rejects.toMatchObject({ status: 403 });
+    expect(publicReads).toBe(1); // the write forced a re-read
+    const { context, reached } = createCheckContext('/two');
+    await permission.check({ read: () => undefined })(context);
+    expect(reached()).toBe(true);
+    expect(publicReads).toBe(1); // and the refreshed set is cached again
   });
 
   test('invalidates the public API cache on refreshCatalog', async () => {
     const clock = 0;
-    const permission = createPermission({ now: () => clock, cacheTtl: 5000 });
+    let publicReads = 0;
+    const permission = await createOpenPermission({ now: () => clock, cacheTtl: 5000 }, (data) =>
+      interceptData(data, {
+        node: {
+          findOne: (original, query) => {
+            if (query?.where?.name === 'public') publicReads += 1;
+            return original(query);
+          },
+        },
+      }),
+    );
     await permission.createNode({ name: 'public', apis: ['GET:/open'] });
     permission.refreshCatalog(createCatalog('GET:/open'));
     await permission.check({ read: () => undefined })(createCheckContext('/open').context);
+    publicReads = 0; // warm from the check above; refreshCatalog is what this test measures
 
-    let publicReads = 0;
-    const original = Model.prototype.findOne;
-    const spy = spyOn(Model.prototype, 'findOne').mockImplementation(function (query) {
-      if (query?.where?.name === 'public') publicReads += 1;
-      return original.call(this, query);
-    });
-    try {
-      expect(publicReads).toBe(0); // warm from the check above
-      permission.refreshCatalog(createCatalog('GET:/open', 'GET:/other'));
-      await permission.check({ read: () => undefined })(createCheckContext('/open').context);
-      expect(publicReads).toBe(1); // refreshCatalog dropped the cached set
-      await permission.check({ read: () => undefined })(createCheckContext('/open').context);
-      expect(publicReads).toBe(1); // and it is cached again
-    } finally {
-      spy.mockRestore();
-    }
+    permission.refreshCatalog(createCatalog('GET:/open', 'GET:/other'));
+    await permission.check({ read: () => undefined })(createCheckContext('/open').context);
+    expect(publicReads).toBe(1); // refreshCatalog dropped the cached set
+    await permission.check({ read: () => undefined })(createCheckContext('/open').context);
+    expect(publicReads).toBe(1); // and it is cached again
   });
 });

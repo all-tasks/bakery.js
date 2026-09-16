@@ -83,11 +83,14 @@ await users.create({ email: 'a@example.com', active: true, tags: [], meta: {} })
 await users.findById(id);
 await users.findOne({ where: { email: 'a@example.com' } });
 await users.findMany({ where: { active: true }, orderBy: { createdAt: 'desc' }, limit: 20 });
+await users.count({ where: { active: true } });
+await users.exists({ where: { email: 'a@example.com' } });
 await users.updateById(id, { active: false }, { revision });
 await users.deleteById(id);
 ```
 
 - `updateById()` 遇到不存在的行或乐观锁失败时，抛出带 `not_found` 或 `conflict` code 的 `DataError`。
+- `count()` 与 `exists()` 只接受与 `findMany()` 相同的 `where`，不接受分页与排序：这些选项会被拒绝而不是静默忽略，避免把「有上限的读取」误当成总数。
 - `id`、`revision`、`createdAt`、`updatedAt` 是必须的框架字段。第一期不能关闭、改名或在 `fields` 中重新声明。
 - 字段声明仅限 `string`、`number`、`boolean`、`json`、以 `?` 表示的可空形式，以及 `['string']`。
 - 索引声明只支持有序字段列表与 `unique`。后端专属索引选项属于 native access。

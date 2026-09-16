@@ -10,8 +10,8 @@ bun run lang
 bun run biome:check
 
 # Structural contracts (dependency direction, file-size budget thresholds, language policy), plus
-# data-next's bun:test suite (excluded from vitest's `bun run test` - see vitest.config.js).
-bun test tests/architecture tests/modules/data-next
+# data's bun:test suite (excluded from vitest's `bun run test` - see vitest.config.js).
+bun test tests/architecture tests/modules/data
 
 # Standalone budget check, so the limit holds even if Biome is unavailable.
 bun run size

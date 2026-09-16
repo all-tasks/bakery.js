@@ -30,8 +30,6 @@ export function assertPermissionOptions(options: unknown): asserts options is Pe
       throw new TypeError('options.catalogWarnWindowMs must be a non-negative integer');
     }
   }
-  if (candidate.database !== undefined)
-    assertNonEmptyString(candidate.database, 'options.database');
   if (candidate.actor !== undefined) {
     assertPlainObject(candidate.actor, 'options.actor');
     assertNonEmptyString(candidate.actor.kind, 'options.actor.kind');

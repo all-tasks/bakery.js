@@ -13,10 +13,10 @@ import {
 } from './permission.fixture.js';
 
 describe('module "permission" - check step', () => {
-  const { createPermission } = createPermissionFixture();
+  const { createOpenPermission } = createPermissionFixture();
 
   async function createGrantedPermission({ route, node = 'private', user = 'u_1' } = {}) {
-    const permission = createPermission();
+    const permission = await createOpenPermission();
     const granted = await permission.createNode({ name: node, apis: [`GET:${route}`] });
     const role = await permission.createRole({ name: `${node}-role`, grants: [granted.id] });
     await permission.upsertUser(user, { roles: [role.id] });
@@ -32,7 +32,7 @@ describe('module "permission" - check step', () => {
   });
 
   test('warns and denies an endpoint outside the catalog', async () => {
-    const permission = createPermission();
+    const permission = await createOpenPermission();
     permission.refreshCatalog(createCatalog('GET:/known'));
     const warn = spyOn(console, 'warn').mockImplementation(() => {});
     try {
@@ -46,7 +46,7 @@ describe('module "permission" - check step', () => {
   });
 
   test('allows public endpoints before inspecting an unauthenticated marker', async () => {
-    const permission = createPermission();
+    const permission = await createOpenPermission();
     await permission.createNode({ name: 'public', apis: ['GET:/open'] });
     permission.refreshCatalog(createCatalog('GET:/open'));
     const { context, reached } = createCheckContext('/open');
@@ -56,7 +56,7 @@ describe('module "permission" - check step', () => {
   });
 
   test('denies unauthenticated non-public requests and missing routes', async () => {
-    const permission = createPermission();
+    const permission = await createOpenPermission();
     permission.refreshCatalog(createCatalog('GET:/private'));
     const { context } = createCheckContext('/private');
     markUnauthenticated(context);
@@ -152,7 +152,7 @@ describe('module "permission" - check step', () => {
   });
 
   test('warns and denies a stale endpoint after catalog refresh', async () => {
-    const permission = createPermission();
+    const permission = await createOpenPermission();
     let routes = [{ method: 'GET', path: '/stale' }];
     permission.refreshCatalog({
       getAllRoutes() {
@@ -173,7 +173,7 @@ describe('module "permission" - check step', () => {
   });
 
   test('denies access when a supplied payload has an incompatible version or missing fields', async () => {
-    const permission = createPermission();
+    const permission = await createOpenPermission();
     permission.refreshCatalog(createCatalog('GET:/shape'));
     const context = () => createCheckContext('/shape').context;
     await expect(
@@ -220,7 +220,7 @@ describe('module "permission" - check step', () => {
 
   test('denies once the stale grace window elapses even when onRefreshError is staleGrace', async () => {
     let clock = 0;
-    const permission = createPermission({ now: () => clock });
+    const permission = await createOpenPermission({ now: () => clock });
     const node = await permission.createNode({
       name: 'grace-timeout',
       apis: ['GET:/grace-timeout'],

@@ -56,8 +56,7 @@ class Permission {
     this.#caches = new PermissionReadCaches(
       options.maxResolvedEntries ?? DEFAULT_MAX_RESOLVED_ENTRIES,
     );
-    const scope = options.scope ?? options.data.scope('permission', { database: options.database });
-    this.#store = new PermissionStore(scope, {
+    this.#store = new PermissionStore(options.data, {
       now: this.#now,
       actor: options.actor ?? { kind: 'system', id: 'permission' },
       cacheTtl: this.#cacheTtl,
@@ -108,7 +107,7 @@ class Permission {
     return this.#afterWrite(roleOps.updateRoleGrants(this.#store, id, grants));
   }
 
-  listAudit(query: AuditQuery = {}): Promise<AuditRow[]> {
+  listAudit(query: AuditQuery = {}): Promise<readonly AuditRow[]> {
     return this.#store.listAudit(assertAuditQuery(query));
   }
 

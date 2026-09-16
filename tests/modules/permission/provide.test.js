@@ -10,10 +10,10 @@ import { markUnauthenticated } from '#modules/permission';
 import { createCatalog, createPermissionFixture } from './permission.fixture.js';
 
 describe('module "permission" - provide', () => {
-  const { createPermission } = createPermissionFixture();
+  const { createOpenPermission } = createPermissionFixture();
 
   async function createGrantedPermission({ route, node, user }) {
-    const permission = createPermission();
+    const permission = await createOpenPermission();
     const granted = await permission.createNode({ name: node, apis: [`GET:${route}`] });
     const role = await permission.createRole({ name: `${node}-role`, grants: [granted.id] });
     await permission.upsertUser(user, { roles: [role.id] });
@@ -22,7 +22,7 @@ describe('module "permission" - provide', () => {
   }
 
   test('provides an anonymous immutable payload for unauthenticated public requests on a real context', async () => {
-    const permission = createPermission();
+    const permission = await createOpenPermission();
     await permission.createNode({ name: 'public', apis: ['GET:/open-real'] });
     permission.refreshCatalog(createCatalog('GET:/open-real'));
     const context = createContext(new Request('http://test.local/open-real'));

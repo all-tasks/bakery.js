@@ -7,23 +7,23 @@ import { HttpError } from '#lib/errors';
 import { createPermissionFixture } from './permission.fixture.js';
 
 describe('module "permission" - nodes and builtins', () => {
-  const { createPermission } = createPermissionFixture();
+  const { createOpenPermission } = createPermissionFixture();
 
   test('canonicalizes endpoint keys before persisting them', async () => {
-    const permission = createPermission();
+    const permission = await createOpenPermission();
     const node = await permission.createNode({ name: 'canon', apis: ['get://users//:id/'] });
     expect(node.apis).toEqual(['GET:/users/:param']);
   });
 
   test('rejects a parent reference that does not exist', async () => {
-    const permission = createPermission();
+    const permission = await createOpenPermission();
     await expect(
       permission.createNode({ name: 'child', parentId: 'unused', apis: [] }),
     ).rejects.toBeInstanceOf(HttpError);
   });
 
   test('rejects node deletion with children and parent cycles', async () => {
-    const permission = createPermission();
+    const permission = await createOpenPermission();
     const parent = await permission.createNode({ name: 'parent', apis: [] });
     const child = await permission.createNode({ name: 'child', parentId: parent.id, apis: [] });
     await expect(permission.deleteNode(parent.id)).rejects.toBeInstanceOf(HttpError);
@@ -31,7 +31,7 @@ describe('module "permission" - nodes and builtins', () => {
   });
 
   test('rejects wildcard, ALL, and dynamic endpoints being assigned to the public node', async () => {
-    const permission = createPermission();
+    const permission = await createOpenPermission();
     const pub = await permission.createNode({ name: 'public', apis: [] });
     await expect(permission.setNodeApis(pub.id, ['ALL:/anything'])).rejects.toThrow(TypeError);
     await expect(permission.setNodeApis(pub.id, ['GET:/files/*'])).rejects.toThrow(TypeError);
@@ -39,7 +39,7 @@ describe('module "permission" - nodes and builtins', () => {
   });
 
   test('protects builtin roots and validates the 401 whitelist', async () => {
-    const permission = createPermission();
+    const permission = await createOpenPermission();
     await permission.createNode({ name: 'public', apis: ['GET:/health'] });
     await permission.seed();
     await expect(permission.assertWhitelist(['GET:/health'])).resolves.toBeUndefined();
@@ -47,7 +47,7 @@ describe('module "permission" - nodes and builtins', () => {
   });
 
   test('seeds builtins twice without duplication', async () => {
-    const permission = createPermission();
+    const permission = await createOpenPermission();
     await expect(permission.seed()).resolves.toBe(permission);
     await expect(permission.seed()).resolves.toBe(permission);
     const roots = await permission.listAudit({ op: 'create', targetType: 'node' });
@@ -55,7 +55,7 @@ describe('module "permission" - nodes and builtins', () => {
   });
 
   test('seed reconciles a poisoned non-builtin "public" node into the canonical builtin shape', async () => {
-    const permission = createPermission();
+    const permission = await createOpenPermission();
     const poisoned = await permission.createNode({ name: 'public', apis: ['GET:/changed'] });
     await permission.seed();
     // setNodeApis on a genuinely builtin node is always rejected; this only rejects here because
@@ -67,7 +67,7 @@ describe('module "permission" - nodes and builtins', () => {
   });
 
   test('serializes concurrent opposite parent moves so at most one succeeds and the tree stays acyclic', async () => {
-    const permission = createPermission();
+    const permission = await createOpenPermission();
     const a = await permission.createNode({ name: 'race-a', apis: ['GET:/race-a'] });
     const b = await permission.createNode({ name: 'race-b', apis: ['GET:/race-b'] });
     const roleA = await permission.createRole({ name: 'race-role-a', grants: [a.id] });
@@ -92,7 +92,7 @@ describe('module "permission" - nodes and builtins', () => {
   });
 
   test('resolves and protects a parent chain longer than the model page limit', async () => {
-    const permission = createPermission();
+    const permission = await createOpenPermission();
     let parent = await permission.createNode({ name: 'deep-0', apis: ['GET:/deep/0'] });
     const root = parent;
     for (let index = 1; index <= 201; index += 1) {
@@ -119,7 +119,7 @@ describe('module "permission" - nodes and builtins', () => {
   });
 
   test('deletes a leaf node once and reports an absent node as a no-op', async () => {
-    const permission = createPermission();
+    const permission = await createOpenPermission();
     const leaf = await permission.createNode({ name: 'leaf', apis: ['GET:/leaf'] });
     expect(await permission.deleteNode(leaf.id)).toBe(1);
     expect(await permission.deleteNode(leaf.id)).toBe(0);

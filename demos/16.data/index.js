@@ -1,115 +1,83 @@
 #!/usr/bin/env bun
-// modules/data Phase 1 walkthrough: register a sqlite database, declare a document-shaped model,
-// exercise channel 1 (uniform CRUD + where DSL + optimistic locking), channel 2 (raw SQL +
-// transaction), and the request-time context.data injection. Uses `:memory:` throughout, so the
-// process leaves no files behind.
-//
-// Does not start a real Bakery/Bun.serve() server: Bakery never exposes the underlying server's
-// stop() (see lib/Bakery.ts), so a live server would leave this process listening forever instead
-// of exiting on its own. `runSteps` + `createContext` (the same primitives Bakery itself calls per
-// request) exercise data.context() exactly the same way, without that side effect - see
-// docs.local/V0907-data-phase1-implementation-recap.md's decision log.
+// Public data walkthrough: a real SQLite model, optimistic locking, request-context command
+// injection, and idempotent shutdown. It uses :memory:, so no database file remains after exit.
 
 import { createContext } from '#lib/context';
 import { runSteps } from '#lib/steps';
 import Data, { DataError } from '#modules/data';
 
-const data = new Data();
-
-// 1. register + connect (sqlite is the zero-dependency default; :memory: leaves no trace on disk)
-data.register({ dialect: 'sqlite', file: ':memory:' });
-await data.connect();
-
-// 2. scope + model
-const blog = data.scope('blog', { database: 'main' });
-const posts = blog.model('post', {
-  fields: {
-    title: 'string',
-    body: 'string',
-    published: 'boolean',
-    tags: ['string'],
-    meta: 'json',
-  },
-  indexes: [{ fields: ['title'], unique: true }],
-});
-
-console.info('--- channel 1: uniform CRUD ---');
-
-const first = await posts.create({
-  title: 'Hello bakery.js',
-  body: 'A tiny document-shaped model.',
-  published: true,
-  tags: ['intro', 'bakery'],
-  meta: { readingMinutes: 2 },
-});
-console.info(`created "${first.title}" (id=${first.id}, revision=${first.revision})`);
-
-await posts.create({
-  title: 'Draft: work in progress',
-  body: 'Not published yet.',
-  published: false,
-  tags: ['draft'],
-  meta: {},
-});
-
-console.info('--- where DSL ---');
-const published = await posts.findMany({ where: { published: true } });
-console.info(`published posts: ${published.map((post) => post.title).join(', ')}`);
-
-const tagged = await posts.findMany({ where: { tags: { has: 'intro' } } });
-console.info(`tagged "intro": ${tagged.map((post) => post.title).join(', ')}`);
-
-const prefixed = await posts.findMany({ where: { title: { startsWith: 'Hello' } } });
-console.info(`title starts with "Hello": ${prefixed.map((post) => post.title).join(', ')}`);
-
-console.info('--- optimistic locking ---');
-const { affected, row: updated } = await posts.updateById(
-  first.id,
-  { published: false },
-  {
-    revision: first.revision,
-  },
-);
-console.info(`updateById succeeded: affected=${affected}, new revision=${updated.revision}`);
-
-try {
-  // `first.revision` is now stale (the row moved to revision 2 above) - this must be rejected.
-  await posts.updateById(first.id, { published: true }, { revision: first.revision });
-} catch (error) {
-  console.info(`stale revision correctly rejected: ${error instanceof DataError} (${error.code})`);
+function assert(condition, message) {
+  if (!condition) throw new Error(message);
 }
 
-console.info('--- channel 2: raw SQL + transaction ---');
-const db = data.db('main');
-const [{ total }] = await db.raw.sql('SELECT COUNT(*) AS total FROM blog_post');
-console.info(`raw.sql count: ${total}`);
-
-await db.transaction(async (tx) => {
-  await tx.run('UPDATE blog_post SET body = ? WHERE title = ?', [
-    'Updated via a channel-2 transaction.',
-    'Draft: work in progress',
-  ]);
+const data = new Data({ name: 'events', dialect: 'sqlite', file: ':memory:' });
+const auditLog = data.model('auditLog', {
+  fields: { action: 'string', actor: 'string', tags: ['string'] },
+  indexes: [{ fields: ['actor'] }],
 });
-const draft = await posts.findOne({ where: { title: 'Draft: work in progress' } });
-console.info(`transaction committed: body="${draft.body}"`);
 
-console.info('--- request-time injection: context.data ---');
-const step = data.context();
-let seenModels;
+console.info('--- open a real SQLite session ---');
+await data.open();
+
+console.info('--- create and query through the public Model ---');
+const created = await auditLog.create({ action: 'login', actor: 'ada', tags: ['security'] });
+assert(typeof created.id === 'string' && created.id.length > 0, 'expected a generated string id');
+assert(created.revision === 1, 'expected a freshly created row at revision 1');
+assert(
+  Number.isSafeInteger(created.createdAt) && created.updatedAt === created.createdAt,
+  'expected createdAt/updatedAt to be equal integer timestamps on creation',
+);
+assert(
+  ['id', 'revision', 'createdAt', 'updatedAt'].every((name) => Object.hasOwn(created, name)),
+  'expected every framework-owned system field to be present on the created row',
+);
+console.info(`created ${created.id} at revision ${created.revision}`);
+const many = await auditLog.findMany({ where: { actor: 'ada' }, orderBy: { createdAt: 'asc' } });
+const one = await auditLog.findOne({ where: { action: 'login' } });
+assert(
+  many.length === 1 && one?.id === created.id,
+  'expected Model queries to find the created row',
+);
+console.info(`findMany and findOne returned ${many.length} matching row`);
+
+console.info('--- update with optimistic locking ---');
+const updated = await auditLog.updateById(
+  created.id,
+  { action: 'logout' },
+  { revision: created.revision },
+);
+assert(updated.id === created.id, 'expected updateById to keep the same primary key');
+assert(updated.revision === 2, 'expected the first update to advance revision to exactly 2');
+assert(
+  updated.createdAt === created.createdAt && updated.updatedAt >= created.updatedAt,
+  'expected createdAt to stay fixed while updatedAt never moves backward',
+);
+console.info(`updated to revision ${updated.revision}`);
+try {
+  await auditLog.updateById(created.id, { action: 'stale write' }, { revision: created.revision });
+  throw new Error('expected the stale update to conflict');
+} catch (error) {
+  if (!(error instanceof DataError) || error.code !== 'conflict') throw error;
+  console.info('stale revision was rejected with conflict');
+}
+
+console.info('--- inject the command-only Model view into a real step ---');
+const context = createContext(new Request('http://localhost/'));
 await runSteps(
   [
-    step,
-    function readHandler(context) {
-      seenModels = context.data;
-      return context.steps.next();
+    data.context(),
+    async (current) => {
+      const row = await current.events.auditLog.findById(created.id);
+      assert(row?.action === 'logout', 'expected context view to call Model commands');
+      assert(Object.isFrozen(current.events), 'expected the context view to be frozen');
+      console.info(`context.events.auditLog found ${row.id}`);
     },
   ],
-  createContext(new Request('http://local.test/posts')),
+  context,
 );
-console.info(`context.data keys: ${Object.keys(seenModels).join(', ')}`);
-console.info(`context.data.post is read-only: create is ${typeof seenModels.post.create}`);
-const viaContext = await seenModels.post.findMany({ where: { published: true } });
-console.info(`read through context.data: ${viaContext.length} published post(s)`);
 
+console.info('--- delete and close idempotently ---');
+assert(await auditLog.deleteById(created.id), 'expected deleteById to remove the row');
 await data.close();
-console.info('done (sqlite :memory: database closed, no files left behind).');
+await data.close();
+console.info('done: row deleted and SQLite session closed twice safely');

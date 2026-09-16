@@ -38,10 +38,12 @@ export async function createRole(store: PermissionStore, input: RoleInput): Prom
   await assertGrantsExist(store, input.grants);
   await store.bumpEpoch();
   const row = await store.roles.create({
-    ...(input.description !== undefined && { description: input.description }),
-    ...(input.conditions !== undefined && { conditions: [...input.conditions] }),
     name: input.name,
+    // Declared fields are all supplied explicitly - see createNode's note.
+    description: input.description ?? null,
+    builtin: null,
     grants: [...input.grants],
+    conditions: input.conditions === undefined ? null : [...input.conditions],
   });
   await store.audit({
     op: 'create',
@@ -63,20 +65,19 @@ export async function updateRoleGrants(
   await assertGrantsExist(store, grants);
   if (role.builtin) await assertBuiltinBinding(store, role.name, grants);
   await store.bumpEpoch();
-  const result = await store.roles.updateById(
+  const updated = await store.roles.updateById(
     role.id,
     { grants: [...grants] },
     { revision: role.revision },
   );
-  if (!result.row) throw new HttpError(409, 'role update did not return a row');
   await store.audit({
     op: 'update',
     targetType: 'role',
     targetId: role.id,
-    revision: result.row.revision,
+    revision: updated.revision,
     via: 'updateRoleGrants',
   });
-  return result.row;
+  return updated;
 }
 
 export async function deleteRole(store: PermissionStore, id: string): Promise<number> {
@@ -85,9 +86,9 @@ export async function deleteRole(store: PermissionStore, id: string): Promise<nu
   if (role.builtin) throw new HttpError(403, 'builtin roles cannot be deleted');
   if (await store.hasUsersWithRole(id)) throw new HttpError(403, 'role is still assigned');
   await store.bumpEpoch();
-  const affected = await store.roles.deleteById(id);
-  if (affected) {
+  const deleted = await store.roles.deleteById(id);
+  if (deleted) {
     await store.audit({ op: 'delete', targetType: 'role', targetId: id, via: 'deleteRole' });
   }
-  return affected;
+  return deleted ? 1 : 0;
 }

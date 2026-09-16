@@ -35,7 +35,14 @@ export async function createNode(
     if (parent.builtin) throw new HttpError(403, 'builtin nodes cannot have children');
   }
   await store.bumpEpoch();
-  const row = await store.nodes.create({ ...input, apis: [...input.apis] });
+  const row = await store.nodes.create({
+    name: input.name,
+    // Every declared field is supplied explicitly: a data declaration is all-or-nothing at insert
+    // time, so an omitted nullable field is a rejected insert rather than a silent `null`.
+    parentId: input.parentId ?? null,
+    apis: [...input.apis],
+    builtin: null,
+  });
   await store.audit({
     op: 'create',
     targetType: 'node',
@@ -57,20 +64,19 @@ export async function setNodeApis(
   if (node.builtin) throw new HttpError(403, 'builtin node APIs are read-only');
   assertPublicApis(node.name, canonical);
   await store.bumpEpoch();
-  const result = await store.nodes.updateById(
+  const updated = await store.nodes.updateById(
     node.id,
     { apis: canonical },
     { revision: node.revision },
   );
-  if (!result.row) throw new HttpError(409, 'node update did not return a row');
   await store.audit({
     op: 'update',
     targetType: 'node',
     targetId: node.id,
-    revision: result.row.revision,
+    revision: updated.revision,
     via: 'setNodeApis',
   });
-  return result.row;
+  return updated;
 }
 
 /** Walks the prospective parent chain from `parentId` upward, rejecting both a pre-existing cycle
@@ -103,20 +109,19 @@ export async function setNodeParent(
     if (node.builtin) throw new HttpError(403, 'builtin nodes cannot be moved');
     if (parentId) await assertAcyclicMove(store, id, parentId);
     await store.bumpEpoch();
-    const result = await store.nodes.updateById(
+    const updated = await store.nodes.updateById(
       id,
       { parentId: parentId ?? null },
       { revision: node.revision },
     );
-    if (!result.row) throw new HttpError(409, 'node update did not return a row');
     await store.audit({
       op: 'move',
       targetType: 'node',
       targetId: id,
-      revision: result.row.revision,
+      revision: updated.revision,
       via: 'setNodeParent',
     });
-    return result.row;
+    return updated;
   });
 }
 
@@ -128,9 +133,9 @@ export async function deleteNode(store: PermissionStore, id: string): Promise<nu
     throw new HttpError(403, 'nodes with children cannot be deleted');
   }
   await store.bumpEpoch();
-  const affected = await store.nodes.deleteById(id);
-  if (affected) {
+  const deleted = await store.nodes.deleteById(id);
+  if (deleted) {
     await store.audit({ op: 'delete', targetType: 'node', targetId: id, via: 'deleteNode' });
   }
-  return affected;
+  return deleted ? 1 : 0;
 }

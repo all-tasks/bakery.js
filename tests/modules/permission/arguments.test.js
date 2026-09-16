@@ -13,7 +13,7 @@ describe('module "permission" - argument validation', () => {
   const { createPermission } = createPermissionFixture();
 
   test('validates constructor options synchronously', () => {
-    const data = new Data();
+    const data = new Data({ name: 'permission-arguments', dialect: 'sqlite', file: ':memory:' });
     expect(() => new Permission()).toThrow(TypeError);
     expect(() => new Permission({ data: {} })).toThrow(TypeError);
     expect(() => new Permission({ data: null })).toThrow(TypeError);
@@ -23,7 +23,7 @@ describe('module "permission" - argument validation', () => {
     expect(() => createPermission({ maxResolvedEntries: 0 })).toThrow(TypeError);
     expect(() => createPermission({ maxResolvedEntries: 1.5 })).toThrow(TypeError);
     expect(() => createPermission({ catalogWarnWindowMs: -1 })).toThrow(TypeError);
-    expect(() => createPermission({ database: '' })).toThrow(TypeError);
+    expect(() => createPermission({ now: 'bogus' })).toThrow(TypeError);
     expect(() => createPermission({ actor: { kind: 'system' } })).toThrow(TypeError);
   });
 

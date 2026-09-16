@@ -3,4 +3,4 @@
 # blob still has the two now-fixed literal NUL bytes this line used to contain (see
 # docs.local/V0911-data-next-inc9-fix3.md, N-1). Forcing the `diff` attribute keeps `git diff`/`git
 # diff --stat` readable across that history without changing either blob's byte content.
-modules/data-next/adapters/mongo/schema.ts diff
+modules/data/adapters/mongo/schema.ts diff

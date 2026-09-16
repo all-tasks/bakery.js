@@ -46,15 +46,15 @@ async function upsertOnce(
   const existing = await store.findUserByUserId(userId);
   if (existing) await assertAdminSurvives(store, existing.roles, nextRoles);
   const patch = {
-    ...(input.name !== undefined && { name: input.name }),
-    ...(input.conditions !== undefined && { conditions: [...input.conditions] }),
+    // Declared fields are all supplied explicitly - see createNode's note.
+    name: input.name ?? null,
+    conditions: input.conditions === undefined ? null : [...input.conditions],
     roles: nextRoles,
   };
   await store.bumpEpoch();
   const row = existing
-    ? (await store.users.updateById(existing.id, patch, { revision: existing.revision })).row
+    ? await store.users.updateById(existing.id, patch, { revision: existing.revision })
     : await store.users.create({ userId, ...patch });
-  if (!row) throw new HttpError(409, 'user update did not return a row');
   await store.audit({
     op: existing ? 'update' : 'create',
     targetType: 'user',
@@ -82,8 +82,8 @@ export async function deleteUser(store: PermissionStore, userId: string): Promis
     if (!user) return 0;
     await assertAdminSurvives(store, user.roles, []);
     await store.bumpEpoch();
-    const affected = await store.users.deleteById(user.id);
-    if (affected) {
+    const deleted = await store.users.deleteById(user.id);
+    if (deleted) {
       await store.audit({
         op: 'delete',
         targetType: 'user',
@@ -91,6 +91,6 @@ export async function deleteUser(store: PermissionStore, userId: string): Promis
         via: 'deleteUser',
       });
     }
-    return affected;
+    return deleted ? 1 : 0;
   });
 }
