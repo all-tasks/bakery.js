@@ -287,10 +287,21 @@ function createResponse({
 
           type = checkBodyType(value);
 
+          // Content-Type, once set (by body or explicitly), locks the body type.
+          // Reassigning body to a different type is a programming error and throws.
+          const currentType = (target.headers ??= headers).get('Content-Type');
+          if (currentType !== null && type !== currentType) {
+            throw new Error(
+              `body type "${type ?? 'unknown'}" does not match response Content-Type "${currentType}"`,
+            );
+          }
+
           target.status ??= 200;
           target.message ??= statuses(200);
 
-          target.headers || (target.headers ??= headers).set('Content-Type', type);
+          if (currentType === null) {
+            target.headers.set('Content-Type', type);
+          }
 
           if (type === 'application/json') {
             target.originalBody = value;

@@ -185,4 +185,69 @@ describe('lib - function "createResponse"', async () => {
       response.invalid = 'invalid';
     }).toThrow();
   });
+
+  describe('body Content-Type guard', () => {
+    test('same type body reassignment is allowed', () => {
+      const response = createResponse();
+      response.body = { a: 1 };
+      expect(response.type).toBe('application/json');
+
+      expect(() => {
+        response.body = { b: 2 };
+      }).not.toThrow();
+
+      expect(response.type).toBe('application/json');
+      expect(response.body).toEqual({ b: 2 });
+    });
+
+    test('mismatched body type throws', () => {
+      const response = createResponse();
+      response.body = { a: 1 };
+
+      expect(() => {
+        response.body = '<html></html>';
+      }).toThrow('body type "text/html" does not match response Content-Type "application/json"');
+    });
+
+    test('body must match manually-set Content-Type', () => {
+      const response = createResponse();
+      response.type = 'text/plain';
+
+      expect(() => {
+        response.body = 'hello';
+      }).not.toThrow();
+
+      expect(response.type).toBe('text/plain');
+      expect(response.body).toBe('hello');
+    });
+
+    test('body clashing with manually-set Content-Type throws', () => {
+      const response = createResponse();
+      response.type = 'text/plain';
+
+      expect(() => {
+        response.body = { a: 1 };
+      }).toThrow('body type "application/json" does not match response Content-Type "text/plain"');
+    });
+
+    test('body that matches Content-Type set via headers.set() is allowed', () => {
+      const response = createResponse();
+      response.headers.set('Content-Type', 'text/html');
+
+      expect(() => {
+        response.body = '<html></html>';
+      }).not.toThrow();
+
+      expect(response.type).toBe('text/html');
+    });
+
+    test('body that clashes with Content-Type set via headers.set() throws', () => {
+      const response = createResponse();
+      response.headers.set('Content-Type', 'text/html');
+
+      expect(() => {
+        response.body = { a: 1 };
+      }).toThrow('body type "application/json" does not match response Content-Type "text/html"');
+    });
+  });
 });
