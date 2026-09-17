@@ -16,8 +16,16 @@ export type BakeryOptions = Partial<ServeOptions> & {
    * Last-resort handler for errors that escape the step chain entirely (e.g. thrown before any
    * step runs, or thrown by an error-boundary step itself). Return a Response to replace the
    * default bare 500; return/resolve undefined to keep the default behavior.
+   *
+   * `context` is the pipeline context whenever it exists: whatever earlier steps already wrote
+   * to `context.response` (status, body, headers) stays readable through it. It is `undefined`
+   * only when the failure happened before `createContext()` completed, so guard for that case.
    */
-  onError?: (error: unknown, req: Request) => Response | undefined | Promise<Response | undefined>;
+  onError?: (
+    error: unknown,
+    req: Request,
+    context: Context | undefined,
+  ) => Response | undefined | Promise<Response | undefined>;
 };
 
 export interface ProvideHandle<T extends object = Record<string, unknown>> {

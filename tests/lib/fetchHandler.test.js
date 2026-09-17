@@ -66,6 +66,34 @@ describe('lib - function "createFetchHandler"', () => {
     expect(await response.text()).toBe('teapot');
   });
 
+  test('passes the pipeline context to onError, keeping state written by earlier steps', async () => {
+    const onError = vi.fn(() => new Response('handled', { status: 503 }));
+
+    const handler = createFetchHandler(
+      [
+        async function tagRequest(context) {
+          context.response.headers.set('x-trace', 'abc');
+          await context.steps.next();
+        },
+        async function fail() {
+          throw new Error('boom');
+        },
+      ],
+      { onError },
+    );
+
+    const response = await handler(new Request('http://localhost/'));
+
+    expect(onError).toHaveBeenCalledTimes(1);
+    expect(response.status).toBe(503);
+
+    const context = onError.mock.calls[0][2];
+
+    expect(context).toBeDefined();
+    expect(context.requestId).toBeTypeOf('string');
+    expect(context.response.headers.get('x-trace')).toBe('abc');
+  });
+
   test('falls back to bare 500 when onError returns undefined', async () => {
     const handler = createFetchHandler(
       [

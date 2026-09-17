@@ -13,7 +13,7 @@ function createFetchHandler(steps: Step[], options: BakeryOptions) {
       return context.response();
     } catch (error) {
       console.error(error);
-      const handled = await options.onError?.(error, req);
+      const handled = await options.onError?.(error, req, context);
       return handled ?? new Response(null, { status: 500 });
     }
   };
