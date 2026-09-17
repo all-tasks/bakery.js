@@ -34,6 +34,14 @@ describe('module "router" - class "Router"', async () => {
       }).toThrow();
     });
   });
+  test('readonly properties cannot be deleted', async () => {
+    const router = new Router({ prefix: '/api' });
+    Object.keys(router).forEach((key) => {
+      expect(Object.getOwnPropertyDescriptor(router, key).configurable).toBe(false);
+      expect(Reflect.deleteProperty(router, key)).toBe(false);
+    });
+    expect(router.routeTree).toBeDefined();
+  });
   test('method "addGlobalSteps"', async () => {
     const router = new Router({ prefix: '/api' });
     expect(router.routeTree.steps.length).toBe(0);

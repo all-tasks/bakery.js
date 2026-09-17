@@ -67,6 +67,14 @@ describe('module "router" - class "Route"', async () => {
       route.steps.push(first);
     }).toThrow();
   });
+  test('readonly properties cannot be deleted', async () => {
+    const route = new Route('GET', 'GET:/api/users');
+    Object.keys(route).forEach((key) => {
+      expect(Object.getOwnPropertyDescriptor(route, key).configurable).toBe(false);
+      expect(Reflect.deleteProperty(route, key)).toBe(false);
+    });
+    expect(route.method).toBe('GET');
+  });
   test('"proxy" make instance readonly', async () => {
     const route = new Route('GET', 'GET:/api/users');
     expect(route.proxy).toBeInstanceOf(Route);

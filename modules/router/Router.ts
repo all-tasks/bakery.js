@@ -108,11 +108,14 @@ class Router {
     });
   }
 
-  readonly prefix!: string;
-  readonly currentNode!: Node;
-  readonly routeTree!: Node;
-  readonly methodSteps!: Record<string, ReadonlyArray<Step>>;
-  readonly statusSteps!: Record<number, ReadonlyArray<Step>>;
+  // `declare` keeps these out of the emitted class body: `Object.defineProperties` above creates
+  // the real non-configurable readonly properties (and in its own order, which is also the
+  // historical JSON/`toString()` field order).
+  declare readonly prefix: string;
+  declare readonly currentNode: Node;
+  declare readonly routeTree: Node;
+  declare readonly methodSteps: Record<string, ReadonlyArray<Step>>;
+  declare readonly statusSteps: Record<number, ReadonlyArray<Step>>;
 
   addGlobalSteps(...steps: Step[]): Router {
     this.#routeTree.addSteps(...steps);
@@ -135,7 +138,7 @@ class Router {
     return this;
   }
 
-  addStatusSteps(status: number, ...steps: Step[]): Router {
+  addStatusSteps(status: number | string, ...steps: Step[]): Router {
     try {
       if (typeof status === 'string') {
         status = parseInt(status, 10);

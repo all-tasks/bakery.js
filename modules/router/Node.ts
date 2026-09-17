@@ -50,11 +50,14 @@ class Node {
     });
   }
 
-  readonly segment!: string;
-  readonly params!: string[];
-  readonly steps!: Step[];
-  readonly nodes!: Record<string, Node>;
-  readonly routes!: Record<string, Route>;
+  // `declare` keeps these out of the emitted class body: the runtime properties are created by
+  // `Object.defineProperties` above, and a real field declaration would pre-create them as
+  // configurable, letting `delete node.params` tear down the readonly view.
+  declare readonly segment: string;
+  declare readonly params: string[];
+  declare readonly steps: Step[];
+  declare readonly nodes: Record<string, Node>;
+  declare readonly routes: Record<string, Route>;
 
   addParams(...params: string[]): Node {
     if (params.length === 0) {

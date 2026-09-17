@@ -28,6 +28,14 @@ describe('module "router" - class "Node"', async () => {
       }).toThrow();
     });
   });
+  test('readonly properties cannot be deleted', async () => {
+    const node = new Node('users');
+    Object.keys(node).forEach((key) => {
+      expect(Object.getOwnPropertyDescriptor(node, key).configurable).toBe(false);
+      expect(Reflect.deleteProperty(node, key)).toBe(false);
+    });
+    expect(node.segment).toBe('users');
+  });
   test('set "segment", and readonly', async () => {
     const node = new Node('users');
     expect(node.segment).toBe('users');

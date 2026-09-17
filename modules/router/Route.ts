@@ -60,11 +60,14 @@ class Route {
     });
   }
 
-  readonly method!: string;
-  readonly path!: string;
-  readonly steps!: Step[];
-  readonly proxy!: Route;
-  readonly meta!: Record<string, unknown>;
+  // `declare` keeps these out of the emitted class body so the runtime properties stay exactly
+  // as `Object.defineProperties` created them (non-configurable readonly), instead of being
+  // pre-created as configurable fields that `delete route.meta` could remove.
+  declare readonly method: string;
+  declare readonly path: string;
+  declare readonly steps: Step[];
+  declare readonly proxy: Route;
+  declare readonly meta: Record<string, unknown>;
 
   addSteps(...steps: Step[]) {
     if (steps.length === 0) {
