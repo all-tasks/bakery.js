@@ -63,11 +63,16 @@ class Node {
     }
 
     params.forEach((param) => {
-      if (typeof param === 'string' && param.match(/^:?([\w-.]+)$/)?.[1]) {
-        this.#params.add(param.slice(1));
-      } else {
+      // The capture group is the single source of truth: it already strips the optional
+      // leading colon. Slicing the raw argument instead mangles bare names ("id" -> "d"),
+      // which is exactly what addNode/mergeNode pass in from `node.params`.
+      const name = typeof param === 'string' ? param.match(/^:?([\w-.]+)$/)?.[1] : undefined;
+
+      if (name === undefined) {
         throw new TypeError('param must be string and match /^:?([\\w-.]+)$/ pattern');
       }
+
+      this.#params.add(name);
     });
 
     return this;

@@ -226,6 +226,47 @@ describe('module "router" - class "Router"', async () => {
     expect(context.route.path).toBe('GET:/api/path/*');
     expect(context.request.params).toEqual({ '*': 'a/b/c/d' });
   });
+  test('method "routing" params stay clean after second registration of same param', async () => {
+    const router = new Router({ prefix: '/api' });
+    router.addRoute('GET:/users/:id', () => {});
+    router.addRoute('PATCH:/users/:id', () => {});
+    const context = {
+      request: {
+        method: 'GET',
+        path: '/api/users/100',
+        params: [],
+      },
+      response: { status: 400 },
+      steps: {
+        after: vi.fn(),
+        next: vi.fn(),
+      },
+    };
+    router.routing().apply(context);
+    expect(context.request.params).toEqual({ id: '100' });
+  });
+  test('method "merge" preserves param names', async () => {
+    console.warn = vi.fn();
+    const main = new Router({ prefix: '/api' });
+    const sub = new Router({ prefix: '/api' });
+    sub.addRoute('GET:/users/:id', () => {});
+    main.merge(sub);
+    main.addRoute('PATCH:/users/:id', () => {});
+    const context = {
+      request: {
+        method: 'PATCH',
+        path: '/api/users/7',
+        params: [],
+      },
+      response: { status: 400 },
+      steps: {
+        after: vi.fn(),
+        next: vi.fn(),
+      },
+    };
+    main.routing().apply(context);
+    expect(context.request.params).toEqual({ id: '7' });
+  });
   test('method "getAllRoutes"', async () => {
     const router = new Router({ prefix: '/api' });
     expect(() => {

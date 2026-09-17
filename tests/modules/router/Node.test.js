@@ -67,6 +67,21 @@ describe('module "router" - class "Node"', async () => {
       node.addParams(':@');
     }).toThrow();
   });
+  test('method "addParams" accepts bare names', async () => {
+    const node = new Node('users');
+    expect(node.addParams('id').params).toEqual(['id']);
+  });
+  test('method "addParams" accepts mixed colon and bare', async () => {
+    const node = new Node('users');
+    node.addParams(':admin', 'guest');
+    expect(node.params).toEqual(['admin', 'guest']);
+  });
+  test('method "addNode" merging same param segment preserves name', async () => {
+    const node = new Node('users');
+    node.addNode(':id');
+    node.addNode(':id');
+    expect(node.nodes[':param'].params).toEqual(['id']);
+  });
   test('method "addSteps"', async () => {
     function first() {}
     function second() {}
@@ -112,6 +127,11 @@ describe('module "router" - class "Node"', async () => {
     expect(Object.values(node.nodes).length).toBe(1);
     expect(Object.values(Object.values(node.nodes)[0].nodes).length).toBe(1);
     expect(Object.values(node.routes).length).toBe(1);
+  });
+  test('method "mergeNode" preserves bare param names', async () => {
+    const node = new Node(':id');
+    node.mergeNode(new Node(':id'));
+    expect(node.params).toEqual(['id']);
   });
   test('method "addRoute"', async () => {
     const node = new Node('users');
