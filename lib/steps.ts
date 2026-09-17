@@ -25,7 +25,10 @@ import type { Context, Step } from './types';
  *
  *              Properties: <br><br>
  *              __length__: The total number of steps in the sequence. <br><br>
- *              __value__: An array of all steps in the sequence. <br><br>
+ *              __value__: A frozen snapshot of every step in the sequence, taken as the step was
+ *              entered. Consecutive steps share one snapshot until something is inserted; a step
+ *              that inserts keeps seeing the pre-insert snapshot, and the next step gets a freshly
+ *              rebuilt one. Mutating the returned array throws. <br><br>
  *              __index__: The index of the current step in the sequence. <br><br>
  *              __current__: The current step being executed. <br><br>
  *
@@ -60,6 +63,16 @@ async function runSteps(steps: Step[], context: Context): Promise<void> {
 
   const localSteps = [...steps]; // copy for avoid pollution the original
 
+  // The frozen `value` snapshot is built lazily and shared across steps, then invalidated by
+  // `insertStep`. Rebuilding it on every step would run Object.freeze over the whole array once
+  // per invocation, which dominates the engine's per-request cost in deeper pipelines.
+  let cachedValue: Step[] | undefined;
+
+  function snapshotSteps(): Step[] {
+    cachedValue ??= Object.freeze([...localSteps]) as Step[];
+    return cachedValue;
+  }
+
   const executeStep = async (index: number) => {
     if (index >= localSteps.length) return;
     const currentStep = localSteps[index];
@@ -73,6 +86,7 @@ async function runSteps(steps: Step[], context: Context): Promise<void> {
       }
       localSteps.splice(index + insertOffset + 1, 0, ...steps);
       insertOffset += steps.length;
+      cachedValue = undefined; // the shared snapshot is stale from the next step onward
     }
 
     function nextStep(): Promise<void> {
@@ -80,12 +94,12 @@ async function runSteps(steps: Step[], context: Context): Promise<void> {
         throw new Error(`Step ${index} [${currentStep.name}] already called next()`);
       }
       nextCalled = true;
-      return Promise.resolve(executeStep(index + 1));
+      return executeStep(index + 1);
     }
 
     context.steps = Object.freeze({
       length: localSteps.length,
-      value: Object.freeze([...localSteps]) as Step[],
+      value: snapshotSteps(),
       index,
       current: currentStep,
       insertStep,
@@ -95,7 +109,7 @@ async function runSteps(steps: Step[], context: Context): Promise<void> {
       next: nextStep,
     });
 
-    return await Promise.resolve(currentStep.call(context, context));
+    return await currentStep.call(context, context);
   };
 
   return executeStep(0);
