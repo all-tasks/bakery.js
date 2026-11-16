@@ -32,6 +32,55 @@ describe('lib - class "Bakery"', () => {
     expect(typeof serveOptions.fetch).toBe('function');
   });
 
+  test('server preserves the original serve result and its mutable methods', async () => {
+    const { default: Bakery } = await import('#lib/Bakery');
+    const server = { stop: vi.fn(), marker: 'original' };
+    serveMock.mockReturnValueOnce(server);
+
+    const bakery = new Bakery();
+
+    expect(bakery.server).toBe(server);
+    expect(Object.keys(bakery)).toContain('server');
+    expect(Object.getOwnPropertyDescriptor(bakery, 'server')).toEqual({
+      value: server,
+      enumerable: true,
+      writable: false,
+      configurable: false,
+    });
+    expect(Object.isFrozen(server)).toBe(false);
+    server.marker = 'changed';
+    expect(bakery.server.marker).toBe('changed');
+    bakery.server.stop(true);
+    expect(server.stop).toHaveBeenCalledWith(true);
+  });
+
+  test('server cannot be replaced, deleted, or redefined', async () => {
+    const { default: Bakery } = await import('#lib/Bakery');
+    const bakery = new Bakery();
+    const original = bakery.server;
+
+    expect(() => {
+      bakery.server = {};
+    }).toThrow(TypeError);
+    expect(() => {
+      delete bakery.server;
+    }).toThrow(TypeError);
+    expect(() => {
+      Object.defineProperty(bakery, 'server', { value: {} });
+    }).toThrow(TypeError);
+    expect(bakery.server).toBe(original);
+  });
+
+  test('constructor propagates serve failures', async () => {
+    const { default: Bakery } = await import('#lib/Bakery');
+    const error = new Error('cannot bind server');
+    serveMock.mockImplementationOnce(() => {
+      throw error;
+    });
+
+    expect(() => new Bakery()).toThrow(error);
+  });
+
   test('regression: steps registered after construction are still run by the captured fetch handler', async () => {
     const { default: Bakery } = await import('#lib/Bakery');
 

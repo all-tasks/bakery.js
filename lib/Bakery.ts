@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 
-import type { Serve } from 'bun';
+import type { Serve, Server } from 'bun';
 import { serve } from 'bun';
 
 import { createFetchHandler } from './fetchHandler.js';
@@ -10,13 +10,19 @@ import type { BakeryOptions, Step } from './types.js';
 class Bakery extends EventTarget {
   #steps: Step[] = [];
 
+  declare readonly server: Server<undefined>;
+
   constructor(options: BakeryOptions = {}) {
     super();
 
-    serve({
+    const server = serve({
       ...options,
       fetch: createFetchHandler(this.#steps, options),
     } as Serve.Options<undefined, never>);
+
+    Object.defineProperties(this, {
+      server: { enumerable: true, writable: false, configurable: false, value: server },
+    });
 
     this.add = this.addSteps.bind(this);
   }
