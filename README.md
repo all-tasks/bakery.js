@@ -17,6 +17,7 @@ import Bakery, {
   assertSchemaRefs,
   Data,
   DataError,
+  generateOpenAPI,
   Router,
   SchemaRegistry,
   validate,
@@ -41,6 +42,8 @@ those optional drivers are loaded only when opening their respective backends.
 `DataError` exposes portable data error codes. `SchemaRegistry` stores Standard Schema
 validators, `validate({ registry })` creates a request validation step, and
 `assertSchemaRefs(router.getAllRoutes(), registry)` checks route references at startup.
+`generateOpenAPI({ routes, registry, info })` turns the same route contracts into a
+deterministic OpenAPI 3.1.0 document.
 
 Run the [public API demo](demos/18.public-api/README.md) with:
 
@@ -53,5 +56,5 @@ and imports it by package name using only declared runtime dependencies. These c
 local consumption of the current source; they do not imply a new npm release. Existing root
 exports and deep import paths remain available.
 
-See the [data module](modules/data/README.md) and [schema module](modules/schema/README.md)
-for the complete APIs. Run `bun run test:all` to include Bun architecture and database tests.
+See the [data module](modules/data/README.md), [schema module](modules/schema/README.md) and
+[OpenAPI demo](demos/21.openapi/README.md) for the complete APIs. Run `bun run test:all` to include Bun architecture and database tests.

@@ -8,6 +8,7 @@ import * as publicApi from '../../index.js';
 import { createContext } from '../../lib/context.js';
 import { runSteps } from '../../lib/steps.js';
 import * as dataApi from '../../modules/data/index.js';
+import * as openapiApi from '../../modules/openapi/index.js';
 import * as permissionApi from '../../modules/permission/index.js';
 import * as resourcesApi from '../../modules/resources/index.js';
 import * as routerApi from '../../modules/router/index.js';
@@ -46,7 +47,7 @@ async function linkDependencies(packageRoot, destination, linked = new Set()) {
 describe('architecture - public package API', () => {
   test('preserves existing exports and forwards every data/schema runtime export', () => {
     expect(publicApi.default).toBe(publicApi.Bakery);
-    for (const barrel of [permissionApi, resourcesApi, routerApi, dataApi, schemaApi]) {
+    for (const barrel of [permissionApi, resourcesApi, routerApi, dataApi, schemaApi, openapiApi]) {
       for (const [name, value] of Object.entries(barrel)) {
         if (name !== 'default') expect(rootExports[name]).toBe(value);
       }
