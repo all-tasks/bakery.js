@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import { z } from 'zod';
 
-import { isStandardSchema } from '../../../modules/schema/types.ts';
+import { isStandardJSONSchema, isStandardSchema } from '../../../modules/schema/types.ts';
 
 import { syncSuccessSchema, typeBoxLikeSchema } from './schema.fixture.js';
 
@@ -47,5 +48,60 @@ describe('module "schema" - function "isStandardSchema"', () => {
 
     expect(isStandardSchema(schema)).toBe(true);
     expect(console.warn).toBeCalled();
+  });
+});
+
+describe('module "schema" - function "isStandardJSONSchema"', () => {
+  test('returns true for a real Zod v4 schema (implements the protocol)', () => {
+    expect(isStandardJSONSchema(z.object({ id: z.uuid() }))).toBe(true);
+    expect(isStandardJSONSchema(z.string())).toBe(true);
+  });
+
+  test('returns true for a minimal hand-written converter', () => {
+    const schema = {
+      '~standard': {
+        version: 1,
+        vendor: 'fake',
+        validate: (value) => ({ value }),
+        jsonSchema: { input: () => ({}), output: () => ({}) },
+      },
+    };
+
+    expect(isStandardJSONSchema(schema)).toBe(true);
+  });
+
+  test('returns false for a Standard Schema that only implements validation', () => {
+    expect(isStandardJSONSchema(syncSuccessSchema())).toBe(false);
+    expect(isStandardJSONSchema(typeBoxLikeSchema())).toBe(false);
+  });
+
+  test('returns false when jsonSchema is missing, malformed, or incomplete', () => {
+    const base = {
+      '~standard': { version: 1, vendor: 'fake', validate: (value) => ({ value }) },
+    };
+
+    expect(isStandardJSONSchema(base)).toBe(false);
+    expect(
+      isStandardJSONSchema({
+        '~standard': { ...base['~standard'], jsonSchema: null },
+      }),
+    ).toBe(false);
+    expect(
+      isStandardJSONSchema({
+        '~standard': { ...base['~standard'], jsonSchema: { input: 'nope', output: () => ({}) } },
+      }),
+    ).toBe(false);
+    expect(
+      isStandardJSONSchema({
+        '~standard': { ...base['~standard'], jsonSchema: { input: () => ({}), output: undefined } },
+      }),
+    ).toBe(false);
+  });
+
+  test('returns false for non-objects', () => {
+    expect(isStandardJSONSchema(undefined)).toBe(false);
+    expect(isStandardJSONSchema(null)).toBe(false);
+    expect(isStandardJSONSchema([])).toBe(false);
+    expect(isStandardJSONSchema('schema')).toBe(false);
   });
 });

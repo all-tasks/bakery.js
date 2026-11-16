@@ -20,13 +20,13 @@ function createRegistry(entries = {}) {
   return registry;
 }
 
-function createRequestStub({ params, query, body } = {}) {
+function createRequestStub({ params, query, body, type = null } = {}) {
   const bodyFn = vi.fn(async () => body);
-  return {
-    params,
-    query,
-    body: bodyFn,
-  };
+  return { params, query, type, body: bodyFn };
+}
+
+function jsonBodyContract(id, required = false) {
+  return { body: { required, content: { 'application/json': { schema: id } } } };
 }
 
 describe('module "schema" - function "validate"', () => {
@@ -39,7 +39,7 @@ describe('module "schema" - function "validate"', () => {
     });
   });
 
-  describe('no schema declared', () => {
+  describe('no contract declared', () => {
     test('calls next() when context.route is undefined', async () => {
       const step = validate({ registry: createRegistry() });
       const order = [];
@@ -57,7 +57,7 @@ describe('module "schema" - function "validate"', () => {
       expect(order).toEqual(['after']);
     });
 
-    test('calls next() when meta.schema is undefined', async () => {
+    test('calls next() when the route has no meta at all', async () => {
       const step = validate({ registry: createRegistry() });
       const order = [];
 
@@ -68,16 +68,13 @@ describe('module "schema" - function "validate"', () => {
             order.push('after');
           },
         ],
-        {
-          route: { method: 'GET', path: '/x', meta: {} },
-          request: createRequestStub(),
-        },
+        { route: { method: 'GET', path: '/x' }, request: createRequestStub() },
       );
 
       expect(order).toEqual(['after']);
     });
 
-    test('calls next() when meta.schema is an object with none of params/query/body set', async () => {
+    test('calls next() when meta only carries unrelated application data', async () => {
       const step = validate({ registry: createRegistry() });
       const order = [];
 
@@ -89,7 +86,7 @@ describe('module "schema" - function "validate"', () => {
           },
         ],
         {
-          route: { method: 'GET', path: '/x', meta: { schema: {} } },
+          route: { method: 'GET', path: '/x', meta: { id: 'x', openapi: { hidden: true } } },
           request: createRequestStub(),
         },
       );
@@ -110,7 +107,7 @@ describe('module "schema" - function "validate"', () => {
           },
         ],
         {
-          route: { method: 'GET', path: '/users', meta: { schema: { params: 'user.id' } } },
+          route: { method: 'GET', path: '/users', meta: { request: { params: 'user.id' } } },
           request: createRequestStub(), // params is undefined
           provide(name, initial) {
             this[name] = initial;
@@ -123,55 +120,53 @@ describe('module "schema" - function "validate"', () => {
     });
   });
 
-  describe('invalid meta.schema shape', () => {
+  describe('contract shape errors', () => {
     async function fail(route) {
       const step = validate({ registry: createRegistry() });
       return runSteps([step], { route, request: createRequestStub() }).catch((e) => e);
     }
 
-    test('meta.schema as a bare string names method, path, and "meta.schema"', async () => {
-      const error = await fail({ method: 'POST', path: '/users', meta: { schema: 'user.create' } });
+    test('legacy meta.schema is rejected with a migration message, not silently ignored', async () => {
+      const error = await fail({
+        method: 'POST',
+        path: '/users',
+        meta: { schema: { body: 'user.create' } },
+      });
 
       expect(error).toBeInstanceOf(Error);
       expect(error).not.toBeInstanceOf(HttpError);
       expect(error.message).toContain('POST');
       expect(error.message).toContain('/users');
-      expect(error.message).toContain('meta.schema');
+      expect(error.message).toContain('meta.schema is no longer supported');
+      expect(error.message).toContain('meta.request');
     });
 
-    test('meta.schema.body as an inline object names method, path, and "meta.schema.body"', async () => {
+    test('a request body entry with an inline schema names the contract slot', async () => {
       const error = await fail({
         method: 'POST',
         path: '/users',
-        meta: { schema: { body: { inline: true } } },
+        meta: {
+          request: {
+            body: { content: { 'application/json': { schema: { inline: true } } } },
+          },
+        },
       });
 
-      expect(error.message).toContain('POST');
-      expect(error.message).toContain('/users');
-      expect(error.message).toContain('meta.schema.body');
+      expect(error.message).toContain('meta.request.body.content["application/json"].schema');
     });
 
-    test('meta.schema.body as a number also names "meta.schema.body"', async () => {
-      const error = await fail({ method: 'POST', path: '/users', meta: { schema: { body: 42 } } });
-
-      expect(error.message).toContain('meta.schema.body');
-    });
-
-    test('meta.schema as null or an array is also rejected', async () => {
-      const nullError = await fail({ method: 'GET', path: '/x', meta: { schema: null } });
-      expect(nullError.message).toContain('meta.schema');
-
-      const arrayError = await fail({ method: 'GET', path: '/x', meta: { schema: [] } });
-      expect(arrayError.message).toContain('meta.schema');
-    });
-
-    test('meta.schema.body as null is rejected', async () => {
+    test('a non-boolean body.required is rejected', async () => {
       const error = await fail({
         method: 'POST',
         path: '/users',
-        meta: { schema: { body: null } },
+        meta: {
+          request: {
+            body: { required: 'yes', content: { 'application/json': { schema: 'user.create' } } },
+          },
+        },
       });
-      expect(error.message).toContain('meta.schema.body');
+
+      expect(error.message).toContain('meta.request.body.required');
     });
   });
 
@@ -181,7 +176,11 @@ describe('module "schema" - function "validate"', () => {
       const step = validate({ registry });
 
       const error = await runSteps([step], {
-        route: { method: 'GET', path: '/users/:id', meta: { schema: { params: 'user.id' } } },
+        route: {
+          method: 'GET',
+          path: '/users/:id',
+          meta: { request: { params: 'user.id' } },
+        },
         request: createRequestStub({ params: { id: 'x' } }),
       }).catch((e) => e);
 
@@ -204,7 +203,7 @@ describe('module "schema" - function "validate"', () => {
         route: {
           method: 'GET',
           path: '/users/:id',
-          meta: { schema: { params: 'user.id', query: 'list.query' } },
+          meta: { request: { params: 'user.id', query: 'list.query' } },
         },
         request: createRequestStub({ params: { id: 'x' }, query: { page: 'x' } }),
       }).catch((e) => e);
@@ -232,7 +231,11 @@ describe('module "schema" - function "validate"', () => {
           },
         ],
         {
-          route: { method: 'GET', path: '/users/:id', meta: { schema: { params: 'user.id' } } },
+          route: {
+            method: 'GET',
+            path: '/users/:id',
+            meta: { request: { params: 'user.id' } },
+          },
           request: createRequestStub({ params: { id: 'x' } }),
           provide(name, initial) {
             this[name] = initial;
@@ -245,14 +248,18 @@ describe('module "schema" - function "validate"', () => {
     });
   });
 
-  describe('body validation', () => {
-    test('does not call request.body() when body schema is not declared', async () => {
+  describe('body validation (v2 semantics)', () => {
+    test('does not call request.body() when no body contract is declared', async () => {
       const registry = createRegistry({ 'user.id': syncSuccessSchema({ id: 'ok' }) });
       const step = validate({ registry });
       const request = createRequestStub({ params: { id: 'x' } });
 
       await runSteps([step], {
-        route: { method: 'GET', path: '/users/:id', meta: { schema: { params: 'user.id' } } },
+        route: {
+          method: 'GET',
+          path: '/users/:id',
+          meta: { request: { params: 'user.id' } },
+        },
         request,
         provide(name, initial) {
           this[name] = initial;
@@ -269,8 +276,12 @@ describe('module "schema" - function "validate"', () => {
       let provided;
 
       await runSteps([step], {
-        route: { method: 'POST', path: '/users', meta: { schema: { body: 'user.create' } } },
-        request: createRequestStub({ body: { name: 'raw' } }),
+        route: {
+          method: 'POST',
+          path: '/users',
+          meta: { request: jsonBodyContract('user.create') },
+        },
+        request: createRequestStub({ body: { name: 'raw' }, type: 'application/json' }),
         provide(_name, initial) {
           provided = initial;
           return { update() {}, replace() {}, seal() {} };
@@ -285,14 +296,115 @@ describe('module "schema" - function "validate"', () => {
       const step = validate({ registry });
 
       const error = await runSteps([step], {
-        route: { method: 'POST', path: '/users', meta: { schema: { body: 'user.create' } } },
-        request: createRequestStub({ body: { name: '' } }),
+        route: {
+          method: 'POST',
+          path: '/users',
+          meta: { request: jsonBodyContract('user.create') },
+        },
+        request: createRequestStub({ body: { name: '' }, type: 'application/json' }),
       }).catch((e) => e);
 
       expect(error).toBeInstanceOf(HttpError);
       expect(error.details).toEqual({
         issues: [{ source: 'body', path: 'name', message: 'bad body' }],
       });
+    });
+
+    test('a missing required body is a 400 with a root body issue', async () => {
+      const registry = createRegistry({ 'user.create': syncSuccessSchema({}) });
+      const step = validate({ registry });
+
+      const error = await runSteps([step], {
+        route: {
+          method: 'POST',
+          path: '/users',
+          meta: { request: jsonBodyContract('user.create', true) },
+        },
+        request: createRequestStub({ body: undefined, type: 'application/json' }),
+      }).catch((e) => e);
+
+      expect(error).toBeInstanceOf(HttpError);
+      expect(error.status).toBe(400);
+      expect(error.details.issues).toEqual([
+        { source: 'body', path: '', message: 'request body is required' },
+      ]);
+    });
+
+    test('a missing optional body skips validation instead of failing', async () => {
+      const registry = createRegistry({ 'user.create': syncFailureSchema('never called') });
+      const step = validate({ registry });
+      const order = [];
+
+      await runSteps(
+        [
+          step,
+          async function after() {
+            order.push('after');
+          },
+        ],
+        {
+          route: {
+            method: 'POST',
+            path: '/users',
+            meta: { request: jsonBodyContract('user.create', false) },
+          },
+          request: createRequestStub({ body: undefined, type: 'application/json' }),
+          provide(name, initial) {
+            this[name] = initial;
+            return { update() {}, replace() {}, seal() {} };
+          },
+        },
+      );
+
+      expect(order).toEqual(['after']);
+    });
+
+    test('a non-matching Content-Type is a 415 before the body is read', async () => {
+      const registry = createRegistry({ 'user.create': syncSuccessSchema({}) });
+      const step = validate({ registry });
+      const request = createRequestStub({ body: 'Ada', type: 'text/plain; charset=utf-8' });
+
+      const error = await runSteps([step], {
+        route: {
+          method: 'POST',
+          path: '/users',
+          meta: { request: jsonBodyContract('user.create', true) },
+        },
+        request,
+      }).catch((e) => e);
+
+      expect(error).toBeInstanceOf(HttpError);
+      expect(error.status).toBe(415);
+      expect(error.message).toBe('Unsupported Media Type');
+      expect(error.details).toEqual({
+        expected: ['application/json'],
+        received: 'text/plain; charset=utf-8',
+      });
+      expect(request.body).not.toHaveBeenCalled();
+    });
+
+    test('charset parameters on application/json still match', async () => {
+      const registry = createRegistry({ 'user.create': syncSuccessSchema({ name: 'ok' }) });
+      const step = validate({ registry });
+      let provided;
+
+      await runSteps([step], {
+        route: {
+          method: 'POST',
+          path: '/users',
+          meta: { request: jsonBodyContract('user.create', true) },
+        },
+        request: createRequestStub({
+          body: { name: 'raw' },
+          type: 'application/json; charset=utf-8',
+        }),
+        provide(_name, initial) {
+          provided = initial;
+          return { update() {}, replace() {}, seal() {} };
+        },
+      });
+
+      expect(provided.body).toEqual({ name: 'ok' });
     });
   });
 
@@ -326,7 +438,11 @@ describe('module "schema" - function "validate"', () => {
       const step = validate({ registry });
 
       const context = createContext(new Request('http://localhost/users?page=1'));
-      context.route = { method: 'GET', path: '/users', meta: { schema: { query: 'list.query' } } };
+      context.route = {
+        method: 'GET',
+        path: '/users',
+        meta: { request: { query: 'list.query' } },
+      };
 
       await runSteps([step], context);
 
@@ -341,7 +457,11 @@ describe('module "schema" - function "validate"', () => {
       const step = validate({ registry });
 
       const context = createContext(new Request('http://localhost/users?page=1'));
-      context.route = { method: 'GET', path: '/users', meta: { schema: { query: 'list.query' } } };
+      context.route = {
+        method: 'GET',
+        path: '/users',
+        meta: { request: { query: 'list.query' } },
+      };
 
       await runSteps([step], context);
 
@@ -355,7 +475,11 @@ describe('module "schema" - function "validate"', () => {
       const step = validate({ registry });
 
       const context = createContext(new Request('http://localhost/users?page=1'));
-      context.route = { method: 'GET', path: '/users', meta: { schema: { query: 'list.query' } } };
+      context.route = {
+        method: 'GET',
+        path: '/users',
+        meta: { request: { query: 'list.query' } },
+      };
 
       await expect(runSteps([step, step], context)).rejects.toThrow(
         'namespace "valid" is already taken',
@@ -368,7 +492,11 @@ describe('module "schema" - function "validate"', () => {
     const step = validate({ registry });
 
     const error = await runSteps([step], {
-      route: { method: 'GET', path: '/users/:id', meta: { schema: { params: 'user.id' } } },
+      route: {
+        method: 'GET',
+        path: '/users/:id',
+        meta: { request: { params: 'user.id' } },
+      },
       request: createRequestStub({ params: { id: 'x' } }),
     }).catch((e) => e);
 

@@ -3,8 +3,15 @@
 # Bakery.js -- Schema
 
 Standard-Schema-based request validation: a `SchemaRegistry` (id -> schema) and a `validate()`
-step factory that validates `params`/`query`/`body` against a route's declared schema ids and
-turns failures into `HttpError(400, 'Validation Failed', { details: { issues } })`.
+step factory that reads a route's flat HTTP contract (`meta.request` / `meta.responses`), validates
+`params`/`query`/`body` against the declared schema ids, and turns failures into
+`HttpError(400, 'Validation Failed', { details: { issues } })` (a body media-type mismatch is
+`HttpError(415)`).
+
+The same contract is the input to **strict directional JSON Schema export**
+(`registry.toJSONSchema(id, { io, target })`) which the planned OpenAPI generator consumes. The
+`meta.schema` namespace used before this version is **removed** - see
+[Route contract](#route-contract-metarequest--metaresponses).
 
 ## Contract: Standard Schema, not a specific library
 
@@ -34,7 +41,12 @@ application creates its own instance and passes it explicitly wherever it's need
 import { z } from 'zod';
 import { SchemaRegistry } from '#modules/schema';
 
-const schemas = new SchemaRegistry({ toJSONSchema: (s) => z.toJSONSchema(s) })
+const schemas = new SchemaRegistry({
+  // Strict, directional converter - used by toJSONSchema(id, { io, target }). Zod v4 implements
+  // `~standard.jsonSchema` itself, so this line is optional for Zod; it is the adapter hook for
+  // validators that only implement `~standard.validate`.
+  jsonSchema: (schema, { io, target }) => z.toJSONSchema(schema, { io, target }),
+})
   .register('user.id', z.object({ id: z.uuid() }))
   .register('user.create', z.object({ name: z.string().min(1), email: z.email() }))
   .register('list.query', z.object({ page: z.coerce.number().int().min(1).default(1) }));
@@ -51,21 +63,25 @@ API:
 | `resolve(id)` | Schema or throws `Error` - use this where an unknown id is a bug, not a normal case (this is what `validate()` uses internally). |
 | `size` | Read-only count (`Object.defineProperties` getter, no setter - matches `Router`'s pattern). |
 | `list()` | `ReadonlyArray<{ id, vendor, version }>` - JSON-serializable summary for IR-lite / startup logging, not for validation. |
-| `toJSONSchema(id)` | See below. |
-| `export()` | `{ [id]: jsonSchema }` for every registered schema - the OpenAPI `components.schemas` shape. Throws (whole call) if any entry can't be converted. |
+| `toJSONSchema(id)` | Legacy, direction-less export. See below. |
+| `toJSONSchema(id, { io, target })` | Strict, directional export (`io: 'input' \| 'output'`, `target: 'draft-2020-12'`). See [Strict export](#strict-directional-export). |
+| `export()` | `{ [id]: jsonSchema }` for every registered schema via the legacy path. **Not** a drop-in OpenAPI `components.schemas` map - see below. Throws (whole call) if any entry can't be converted. |
 
 ### id shape
 
 `/^[A-Za-z0-9][A-Za-z0-9._-]*$/` - deliberately the same character set OpenAPI allows for
-`components.schemas` keys, so `export()`'s result can be dropped into an OpenAPI document without
-renaming anything. Convention (not enforced): `<domain>.<shape>`, e.g. `user.create`, `user.id`,
-`list.query`. Don't encode the slot (body/query/params) into the id - the same shape can be reused
-across slots.
+`components.schemas` keys, so a registered id can be reused as a component name without renaming
+anything. That does **not** make `export()` a drop-in `components` map (local `$ref`s are not
+relocated and there is no input/output split); consuming documents must go through the strict
+export path plus the planned OpenAPI generator. Convention (not enforced): `<domain>.<shape>`,
+e.g. `user.create`, `user.id`, `list.query`. Don't encode the slot (body/query/params) into the id
+- the same shape can be reused across slots and across request/response directions.
 
-### `toJSONSchema()` resolution order
+### `toJSONSchema(id)` - legacy resolution order
 
-Standard Schema does not itself define JSON Schema export - it's a vendor extension, and this
-module cannot import any specific validator library. Resolution order:
+Standard Schema does not itself define JSON Schema export, and this module cannot import any
+specific validator library. This one-argument path is kept for backward compatibility only; it has
+no input/output direction and its result is not promised to be embeddable. Resolution order:
 
 1. **The converter injected at construction** (`new SchemaRegistry({ toJSONSchema: (s) => z.toJSONSchema(s) })`).
    One line on the application side, zero dependencies on the framework side.
@@ -79,28 +95,80 @@ module cannot import any specific validator library. Resolution order:
    never does a sniffing `import('zod')` - that would be a hidden, environment-dependent optional
    runtime dependency.
 
-## Route `meta.schema`
+### Strict directional export
 
 ```ts
-interface SchemaMeta {
+registry.toJSONSchema('user.create', { io: 'input', target: 'draft-2020-12' });
+registry.toJSONSchema('user.view', { io: 'output', target: 'draft-2020-12' });
+```
+
+`io` and `target` are both required (`io: 'input' | 'output'`, `target: 'draft-2020-12'`).
+Resolution order, and the guarantees that make the result usable for OpenAPI generation:
+
+1. **The `jsonSchema` converter** passed to the constructor, called as
+   `(schema, { id, io, target, vendor })`. A throwing converter, an invalid result, or a returned
+   Promise fails the export - there is no "try the next converter".
+2. **The schema's own Standard JSON Schema exporter**:
+   `schema['~standard'].jsonSchema.input | output({ target })`. Zod v4 implements this; a schema
+   that only implements `~standard.validate` has no direction and lands in step 3.
+3. **Explicit failure**: `JSONSchemaExportError` naming the schema id, `io`, `target`, and vendor.
+
+Unlike the legacy path, the strict path **never** falls back to the legacy converter or the
+TypeBox pass-through - neither can prove direction, and silently exporting an output-shaped schema
+as "input" is worse than failing. Additional guarantees:
+
+- **Synchronous only.** A Promise/thenable result is an error, never serialized as `{}`.
+- **Boolean or plain-object root.** Arrays, primitives (other than boolean), `undefined`, functions
+  and symbols are rejected.
+- **JSON-safe, recursively.** `BigInt`, non-finite numbers, `Date`/`Map`/`Set`/class instances,
+  accessors and cycles are rejected; diagnostics carry an RFC 6901 JSON Pointer
+  (`/properties/user/anyOf/0`). Non-enumerable and symbol-keyed properties are ignored, because
+  they cannot appear in JSON (Zod's own `~standard.jsonSchema` result carries hidden metadata that
+  way).
+- **Dialect check.** A declared `$schema` must be the requested dialect (or omit `$schema`);
+  `draft-07` or `openapi-3.0` output can not be passed off as `draft-2020-12`.
+- **Deep copy.** Each call returns a fresh snapshot, so a caller mutating a generated document
+  cannot corrupt the registry. An optional per-generation `Map` cache (`id` + `io` + `target`) is
+  available to batch consumers (the OpenAPI generator), never reused across generations.
+- **`$ref` is not rewritten.** A recursive schema may legitimately export `$ref: "#"`; embedding
+  it into `components` is the generator's job, not this method's.
+
+`export()` remains the legacy `{ [id]: jsonSchema }` helper. Despite ids being valid
+`components.schemas` key names, its output is **not** a drop-in `components` map: local `$ref`s are
+not relocated, `$id`/anchors are not handled, and there is no input/output split.
+
+## Route contract: `meta.request` / `meta.responses`
+
+```ts
+interface HTTPRequestContract {
   params?: string; // registry id
   query?: string;  // registry id
-  body?: string;   // registry id
+  body?: {
+    required?: boolean; // default false; `true` => a missing body is a 400
+    content: {
+      // first version accepts only this media type
+      'application/json': { schema: string };
+    };
+  };
+}
+
+interface HTTPResponsesContract {
+  [status: string]: {
+    // '100'..'599', or 'default'
+    description: string; // required
+    content?: {
+      // omitted = no response body
+      [mediaType: string]: { schema?: string };
+    };
+  };
 }
 ```
 
-**MVP only accepts registry ids (strings), not inline schema objects.** This is deliberate, not an
-oversight: `SchemaRegistry.export()`'s OpenAPI `components.schemas` shape needs a stable key per
-schema, and an inline schema has no natural id to hang a `$ref` off. Register even one-off shapes.
-`SchemaRef` may be relaxed to `string | StandardSchemaV1` later - that's a backward-compatible
-change; going the other way would not be.
-
-**`headers` and `responses` are reserved key names, not implemented.** They are intentionally
-*not* part of the `SchemaMeta` type - putting them in the type (even annotated "reserved, not
-validated") would let route registration and any future meta-namespace validation silently accept
-them as legitimate, while validating nothing. That is a worse failure mode than "the field doesn't
-exist yet": don't use `meta.schema.headers` or `meta.schema.responses` for anything else, they may
-be implemented in a future version.
+**Only registry ids (strings), not inline schema objects.** A stable id is what a JSON Schema
+`$ref` (and an OpenAPI component name) needs; register even one-off shapes. `params`/`query`/
+`body.content[...].schema` and every response `content[...].schema` may reference the same id
+across slots and across request (input) and response (output) directions - the direction is chosen
+by the consumer, not by the id.
 
 ```ts
 import Router from '#modules/router';
@@ -112,17 +180,69 @@ router.addGlobalSteps(validate({ registry: schemas }));
 
 router.POST('/users', createUser).updateMeta({
   id: 'user.create',
-  schema: { body: 'user.create' },
+  request: {
+    body: { required: true, content: { 'application/json': { schema: 'user.create' } } },
+  },
+  responses: {
+    201: {
+      description: 'Created',
+      content: { 'application/json': { schema: 'user.create' } },
+    },
+  },
 });
 
 router.GET('/users/:id', getUser).updateMeta({
   id: 'user.get',
-  schema: { params: 'user.id' },
+  request: { params: 'user.id' },
+  responses: {
+    200: {
+      description: 'The requested user',
+      content: { 'application/json': { schema: 'user.id' } },
+    },
+  },
 });
 ```
 
-`updateMeta()` is a **shallow merge** - a second `updateMeta({ schema: ... })` call replaces the
-whole `schema` namespace, it does not merge into its individual keys (`params`/`query`/`body`).
+`meta.request` and `meta.responses` are **framework-reserved namespaces** (HTTP contract data);
+every other `meta.*` key remains application data. `meta.openapi` (`operationId` / `summary` /
+`description` / `tags` / `deprecated` / `hidden` / `security`) is reserved for the planned OpenAPI
+generator.
+
+### Breaking change: `meta.schema` is removed
+
+There is no compatibility read. A route that still declares `meta.schema` fails `validate()`,
+`assertSchemaRefs()`, and `readContract()` with:
+
+```text
+invalid meta.schema on route POST /api/users: meta.schema is no longer supported; declare
+meta.request and meta.responses instead (see modules/schema/README.md)
+```
+
+Migration mapping:
+
+| Old | New |
+| --- | --- |
+| `schema: { params: 'user.id' }` | `request: { params: 'user.id' }` |
+| `schema: { query: 'list.query' }` | `request: { query: 'list.query' }` |
+| `schema: { body: 'user.create' }` | `request: { body: { content: { 'application/json': { schema: 'user.create' } } } }` |
+| - | `responses: { 200: { description: '...', content: { 'application/json': { schema: '...' } } } }` |
+
+`updateMeta()` is a **shallow merge** - a second `updateMeta({ request: ... })` call replaces the
+whole `request` namespace rather than merging its keys (`params`/`query`/`body`).
+
+### Runtime semantics (v2)
+
+- `meta.request.body.required: true` -> a missing body is
+  `HttpError(400, 'Validation Failed', { details: { issues: [{ source: 'body', path: '', message: 'request body is required' }] } })`.
+  Without `required`, a missing body is simply not validated.
+- A declared `body.content` media type selects the schema. If the request's `Content-Type` does not
+  match any declared media type, the result is `HttpError(415, 'Unsupported Media Type')` with
+  `details: { expected, received }` - not a 400. A request with no `Content-Type` at all is treated
+  as a mismatch only when a body is actually present.
+- Only `application/json` is supported for request bodies in this version; a contract declaring any
+  other request media type is rejected when read. Response `content` media types are free-form
+  (they are documentation for now).
+- `context.valid` keeps carrying the validated/coerced values.
 
 ## Registering `validate()`: two hard rules
 
@@ -187,16 +307,21 @@ fields on it, and some of that may not be safe to expose.
 **The `message` text comes straight from whatever the schema author wrote.** This framework cannot
 filter it - do not put server secrets or internal details into a schema's own error messages.
 
-Programmer errors - an unresolvable schema id (typo'd in `meta.schema`), a malformed
-`meta.schema` shape, a schema that throws instead of returning a Standard Schema result - are
-plain `Error`s, not `HttpError`s, and fall through to an opaque 500. They are never reshaped into
-a 4xx that would leak an internal schema id to the client.
+A declared body media-type mismatch is a different failure: `HttpError(415, 'Unsupported Media
+Type')` with `details: { expected: [...], received: '<request Content-Type>' }`, exposed like any
+other 4xx (see [Runtime semantics](#runtime-semantics-v2)).
+
+Programmer errors - an unresolvable schema id (typo'd in `meta.request`/`meta.responses`), a
+malformed contract shape, a legacy `meta.schema`, a schema that throws instead of returning a
+Standard Schema result - are plain `Error`s, not `HttpError`s, and fall through to an opaque 500.
+They are never reshaped into a 4xx that would leak an internal schema id to the client.
 
 ## Catching typo'd schema ids before they ship: `assertSchemaRefs()`
 
-A typo like `meta.schema.body: 'user.craete'` is invisible until the first real request hits that
-route, at which point it's an opaque 500. Call `assertSchemaRefs()` once at application startup,
-after every route and every schema is registered:
+A typo like `meta.request.body.content['application/json'].schema: 'user.craete'` is invisible
+until the first real request hits that route, at which point it's an opaque 500. Call
+`assertSchemaRefs()` once at application startup, after every route and every schema is
+registered:
 
 ```ts
 import { assertSchemaRefs } from '#modules/schema';
@@ -205,10 +330,14 @@ const { total, withSchema } = assertSchemaRefs(router.getAllRoutes(), schemas);
 console.info(`${withSchema}/${total} routes declare a schema`);
 ```
 
-Throws a single `Error` listing every unresolved `meta.schema.*` reference (with route method +
-path) if anything doesn't resolve; otherwise returns `{ total, withSchema }` for a one-line startup
-log. This is the only mitigation for the typo risk above - once the meta -> steps compiler lands,
-this check moves to compile time and stops being something you have to remember to call.
+It checks **both request and response** references: `meta.request.params`/`query`/`body.content[...]`
+and every `meta.responses[...].content[...].schema`. Throws a single `Error` listing every
+unresolved reference (with route method, path, and the exact contract slot) if anything doesn't
+resolve; otherwise returns `{ total, withSchema }` (`withSchema` = routes declaring at least one
+reference) for a one-line startup log. Because it shares `readContract()` with `validate()`, a
+legacy `meta.schema` or malformed contract fails here before any request can hit it. This is the
+only mitigation for the typo risk above - once the meta -> steps compiler lands, this check moves
+to compile time and stops being something you have to remember to call.
 
 ## `context.valid`: reading the validated (and possibly coerced) value
 
@@ -217,7 +346,7 @@ that coerce (`z.coerce.number()`, `.default()`, ...) return a transformed `value
 transformed value is what lands in `context.valid`, not in `context.request`:
 
 ```ts
-router.GET('/users', listUsers).updateMeta({ schema: { query: 'list.query' } });
+router.GET('/users', listUsers).updateMeta({ request: { query: 'list.query' } });
 
 async function listUsers(context) {
   context.request.query.page; // '1' - raw string, untouched
@@ -225,8 +354,8 @@ async function listUsers(context) {
 }
 ```
 
-Only slots that were declared in `meta.schema` are populated on `context.valid` - an undeclared
-slot is `undefined`, not the raw unvalidated input for that slot.
+Only slots declared in `meta.request` are populated on `context.valid` - an undeclared slot is
+`undefined`, not the raw unvalidated input for that slot.
 
 `context.valid` is a read-only view (`context.provide()` - see `lib/provide.ts`); assigning to it
 throws. Running `validate()` twice against the same request (e.g. accidentally combining the
@@ -246,12 +375,15 @@ write" mechanism. If you see that error, you have `validate()` wired in twice fo
   handler should read the body with the default reader.**
 - **Malformed JSON produces a misleading validation message.** For the same reason above
   (`body()` swallows parse failures into `undefined`), a syntactically broken JSON body reads as
-  "expected object, received undefined" rather than "JSON parse error". `lib/request.ts` is
-  intentionally not touched by this module.
+  "request body is required" (when `required: true`) or as "expected object, received undefined"
+  rather than "JSON parse error". `lib/request.ts` is intentionally not touched by this module.
+- **A body with no `Content-Type` cannot be validated.** With no header, `validate()` reads the
+  body as JSON to tell "empty" from "present"; a present body then fails the media-type check with
+  415. Send `Content-Type: application/json` (Bun's `fetch` does not add it for a string body).
 - **No development-mode response validation.** Planned for a later phase; response-side validation
   needs `context.response`'s read/write timing sorted out first.
 - **No OpenAPI docs endpoint / Console integration.** This module only guarantees the data those
-  would consume is available and serializable (`list()`, `export()`).
+  would consume is available and serializable (`list()`, `export()`, strict `toJSONSchema()`).
 
 ## Escape hatch reference
 

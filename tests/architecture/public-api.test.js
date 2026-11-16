@@ -83,7 +83,11 @@ describe('architecture - public package API', () => {
         context.response.status = 200;
         context.response.body = context.valid.body;
       })
-      .updateMeta({ schema: { body: 'post.create' } });
+      .updateMeta({
+        request: {
+          body: { required: true, content: { 'application/json': { schema: 'post.create' } } },
+        },
+      });
     expect(publicApi.assertSchemaRefs(router.getAllRoutes(), registry)).toEqual({
       total: 1,
       withSchema: 1,

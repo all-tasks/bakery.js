@@ -1,13 +1,24 @@
+import type {
+  JSONSchemaConverter,
+  JSONSchemaExportOptions,
+  JSONSchemaValue,
+} from './jsonSchema.js';
+import { exportJSONSchema } from './jsonSchema.js';
 import type { StandardSchemaV1 } from './types.js';
 import { isStandardSchema } from './types.js';
 
-// Same character set as OpenAPI's `components.schemas` key names, so `export()`'s result can be
-// dropped into an OpenAPI document without renaming anything - see modules/schema/README.md §id.
+// Deliberately the same character set OpenAPI allows for `components.schemas` key names, so
+// registered ids can be reused as component names without renaming anything. This does NOT make
+// `export()` a drop-in `components` map - see `export()` for the remaining gaps.
 const ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 
 interface SchemaRegistryOptions {
-  /** Optional JSON Schema converter, e.g. `(s) => z.toJSONSchema(s)`. See `toJSONSchema()`. */
+  /** Legacy, direction-less JSON Schema converter, e.g. `(s) => z.toJSONSchema(s)`. Only used by
+   *  the one-argument `toJSONSchema(id)`; see that method. */
   toJSONSchema?: (schema: StandardSchemaV1) => unknown;
+  /** Strict, directional converter, e.g. `(s, { io, target }) => z.toJSONSchema(s, { io, target })`.
+   *  Used by the two-argument `toJSONSchema(id, options)` instead of `~standard.jsonSchema`. */
+  jsonSchema?: JSONSchemaConverter;
 }
 
 interface SchemaListEntry {
@@ -26,6 +37,8 @@ class SchemaRegistry {
 
   #toJSONSchema?: (schema: StandardSchemaV1) => unknown;
 
+  #jsonSchema?: JSONSchemaConverter;
+
   constructor(options: SchemaRegistryOptions = {}) {
     if (typeof options !== 'object' || options === null || Array.isArray(options)) {
       throw new TypeError('options must be an object');
@@ -33,8 +46,12 @@ class SchemaRegistry {
     if (options.toJSONSchema !== undefined && typeof options.toJSONSchema !== 'function') {
       throw new TypeError('options.toJSONSchema must be a function');
     }
+    if (options.jsonSchema !== undefined && typeof options.jsonSchema !== 'function') {
+      throw new TypeError('options.jsonSchema must be a function');
+    }
 
     this.#toJSONSchema = options.toJSONSchema;
+    this.#jsonSchema = options.jsonSchema;
 
     Object.defineProperties(this, {
       size: {
@@ -87,7 +104,7 @@ class SchemaRegistry {
     return this.#schemas.get(id);
   }
 
-  /** Like `get()`, but throws instead of returning `undefined` for an unknown id. */
+  /** Like `get()`, but throws instead of returning `undefined`. */
   resolve(id: string): StandardSchemaV1 {
     const schema = this.#schemas.get(id);
 
@@ -112,13 +129,42 @@ class SchemaRegistry {
     );
   }
 
-  /** Exports `id`'s schema as JSON Schema. Resolution order: (1) the converter injected at
-   *  construction, if any; (2) a stripped structured clone, if the schema is TypeBox-shaped
-   *  (`~standard.vendor === 'typebox'` - checked by vendor, not by duck-typing the shape, since
-   *  other vendors like Valibot also carry `type`/`kind` keys); (3) throws, naming the vendor -
-   *  never sniffs an optional `import('zod')`, that would be a hidden runtime dependency. */
-  toJSONSchema(id: string): unknown {
+  /** Legacy, direction-less export. See the overload below for the strict replacement. */
+  toJSONSchema(id: string): unknown;
+  /**
+   * Strict, directional JSON Schema export. Resolution order: (1) the `jsonSchema` converter
+   * provided at construction; (2) the schema's own `~standard.jsonSchema.input/output`; (3) a
+   * `JSONSchemaExportError`. The legacy converter and the TypeBox pass-through are never used
+   * here, because neither can prove direction. The root is a boolean or plain object, the result
+   * is JSON-safe, deep-copied, and every failure names the id, direction and target.
+   */
+  toJSONSchema(id: string, options: JSONSchemaExportOptions): JSONSchemaValue;
+  toJSONSchema(id: string, options?: JSONSchemaExportOptions): unknown {
     const schema = this.resolve(id);
+
+    if (options === undefined) {
+      return this.#legacyJSONSchema(id, schema);
+    }
+    if (typeof options !== 'object' || options === null || Array.isArray(options)) {
+      throw new TypeError('options must be an object');
+    }
+
+    return exportJSONSchema(schema, {
+      id,
+      io: options.io,
+      target: options.target,
+      converter: this.#jsonSchema,
+    });
+  }
+
+  /**
+   * The original one-argument `toJSONSchema()` contract, unchanged: (1) the converter injected at
+   * construction, if any; (2) a stripped structured clone, if the schema is TypeBox-shaped
+   * (`~standard.vendor === 'typebox'` - checked by vendor, not by duck-typing the shape, since
+   * other vendors like Valibot also carry `type`/`kind` keys); (3) throws, naming the vendor -
+   * never sniffs an optional `import('zod')`, that would be a hidden runtime dependency.
+   */
+  #legacyJSONSchema(id: string, schema: StandardSchemaV1): unknown {
     const standard = schema['~standard'];
 
     if (this.#toJSONSchema) {
@@ -137,10 +183,19 @@ class SchemaRegistry {
     );
   }
 
-  /** `{ [id]: jsonSchema }` for every registered schema - the OpenAPI `components.schemas` shape.
-   *  Throws (the whole call) if any registered schema cannot be converted, rather than silently
-   *  skipping it - the only consumer is documentation/Console export, where a silent gap is
-   *  harder to debug than an upfront error. */
+  /**
+   * `{ [id]: jsonSchema }` for every registered schema via the legacy direction-less path.
+   *
+   * NOT a drop-in OpenAPI `components.schemas` map, despite ids being valid component key names:
+   * local references are not relocated (a recursive schema's `$ref: "#"` would change meaning once
+   * embedded), `$id`/`$anchor` are not handled, and there is no input/output direction. Use the
+   * strict `toJSONSchema(id, { io, target })` overload, and the planned OpenAPI generator, to build
+   * documents.
+   *
+   * Throws (the whole call) if any registered schema cannot be converted, rather than silently
+   * skipping it - the only consumer is documentation/Console export, where a silent gap is harder
+   * to debug than an upfront error.
+   */
   export(): Record<string, unknown> {
     return Object.fromEntries([...this.#schemas.keys()].map((id) => [id, this.toJSONSchema(id)]));
   }

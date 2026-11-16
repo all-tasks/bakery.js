@@ -13,6 +13,7 @@ describe('module "schema" - class "SchemaRegistry"', () => {
     expect(() => new SchemaRegistry(null)).toThrow(TypeError);
     expect(() => new SchemaRegistry([])).toThrow(TypeError);
     expect(() => new SchemaRegistry({ toJSONSchema: 'nope' })).toThrow(TypeError);
+    expect(() => new SchemaRegistry({ jsonSchema: 'nope' })).toThrow(TypeError);
     expect(() => new SchemaRegistry()).not.toThrow();
     expect(() => new SchemaRegistry({})).not.toThrow();
   });
@@ -170,6 +171,19 @@ describe('module "schema" - class "SchemaRegistry"', () => {
       expect(() => registry.toJSONSchema('user.create')).toThrow(
         'cannot export JSON Schema for schema "user.create" (vendor "valibot"): register a toJSONSchema converter',
       );
+    });
+
+    test('the strict overload validates options and resolves the id through the registry', () => {
+      const registry = new SchemaRegistry();
+      expect(() =>
+        registry.toJSONSchema('unknown.id', { io: 'input', target: 'draft-2020-12' }),
+      ).toThrow(/not registered/);
+
+      registry.register('user.id', typeBoxLikeSchema());
+      // TypeBox-shaped but no `~standard.jsonSchema` and no strict converter: explicit failure.
+      expect(() =>
+        registry.toJSONSchema('user.id', { io: 'input', target: 'draft-2020-12' }),
+      ).toThrow(/no directional JSON Schema export capability/);
     });
 
     test('throws for an unknown id', () => {

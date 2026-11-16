@@ -1,15 +1,18 @@
 import { HttpError } from '#lib/errors';
 import type { Context, Step } from '#lib/types';
+
+import type { HTTPContract, HTTPRequestBodyContract } from './contract.js';
+import { readContract } from './contract.js';
 import { SchemaRegistry } from './SchemaRegistry.js';
-import type { SchemaIssue, SchemaMeta, StandardSchemaV1 } from './types';
+import type { SchemaIssue, StandardSchemaV1 } from './types.js';
 
 interface ValidateOptions {
   registry: SchemaRegistry;
 }
 
 /** Shape of the `valid` namespace `validate()` provides via `context.provide('valid', ...)` on
- *  success. Each slot is only populated when the corresponding `meta.schema` entry was declared -
- *  an undeclared slot is `undefined`, not the raw unvalidated input. */
+ *  success. Each slot is only populated when the corresponding `meta.request` entry was declared
+ *  and validated - an undeclared slot is `undefined`, not the raw unvalidated input. */
 export interface ValidContext {
   readonly params?: unknown;
   readonly query?: unknown;
@@ -27,15 +30,7 @@ declare module '#lib/types' {
   }
 }
 
-const SCHEMA_KEYS = ['params', 'query', 'body'] as const;
-
-type SchemaSource = (typeof SCHEMA_KEYS)[number];
-
-function describeValue(value: unknown): string {
-  if (value === null) return 'null';
-  if (Array.isArray(value)) return 'an array';
-  return `a ${typeof value}`;
-}
+type SchemaSource = 'params' | 'query' | 'body';
 
 /**
  * formatPath - Normalizes a Standard Schema issue path into a dotted string. Path segments can be
@@ -78,57 +73,75 @@ async function runStandardValidate(
   return result as StandardSchemaV1.Result<unknown>;
 }
 
-/**
- * readSchemaMeta - Reads and shape-checks `route.meta.schema`. Returns `undefined` when there is
- *                   no route, or no `meta.schema` (the common case - most routes are not
- *                   validated). Throws a plain `Error` (programmer error - `route.updateMeta()`
- *                   does not itself check `meta.schema`'s shape, see Route.ts:82-86) naming the
- *                   route's method, path, and the offending key when `meta.schema` or one of its
- *                   `params`/`query`/`body` entries is not a string registry id.
- */
-function readSchemaMeta(route: Context['route']): SchemaMeta | undefined {
-  const meta = route?.meta as Record<string, unknown> | undefined;
+/** Normalizes a `Content-Type` header to its bare media type (`text/plain; charset=utf-8` ->
+ *  `text/plain`); `undefined` when the header is absent. */
+function normalizeMediaType(contentType: string | null): string | undefined {
+  const mediaType = contentType?.split(';')[0]?.trim().toLowerCase();
 
-  if (meta === undefined || meta.schema === undefined) {
-    return undefined;
-  }
+  return mediaType ? mediaType : undefined;
+}
 
-  const location = `route ${route?.method ?? '?'} ${route?.path ?? '?'}`;
-  const rawSchema = meta.schema;
-
-  if (typeof rawSchema !== 'object' || rawSchema === null || Array.isArray(rawSchema)) {
-    throw new Error(
-      `invalid meta.schema on ${location}: expected an object, got ${describeValue(rawSchema)}`,
-    );
-  }
-
-  const record = rawSchema as Record<string, unknown>;
-  const result: SchemaMeta = {};
-
-  SCHEMA_KEYS.forEach((key) => {
-    const value = record[key];
-
-    if (value === undefined) {
-      return;
-    }
-    if (typeof value !== 'string') {
-      throw new Error(
-        `invalid meta.schema.${key} on ${location}: expected a registry id (string), got ${describeValue(value)}`,
-      );
-    }
-
-    result[key] = value;
+function mediaTypeMismatch(declared: ReadonlyArray<string>, context: Context): HttpError {
+  return new HttpError(415, 'Unsupported Media Type', {
+    details: { expected: declared, received: context.request.type },
   });
-
-  return Object.keys(result).length ? result : undefined;
 }
 
 /**
- * validate - Step factory: reads `context.route.meta.schema`, resolves each declared slot
- *            (`params`/`query`/`body`) against `registry`, and either lets the request through
- *            (`context.provide('valid', ...)` with the validated/coerced values) or throws
- *            `HttpError(400, 'Validation Failed', { details: { issues } })` - reusing the existing
- *            `errorBoundary` + `jsonErrorHandler` pipeline rather than shaping its own response.
+ * validateBody - v2 request-body semantics for one declared `meta.request.body`:
+ *                - a declared media type that does not match the request's `Content-Type` is a 415;
+ *                - a missing body is a 400 only when `required: true` (an optional body is
+ *                  simply not validated when absent);
+ *                - otherwise the schema for the matching media type validates the parsed body.
+ *
+ *                The body is only read after a declared media type matched, or when there is no
+ *                `Content-Type` at all (read as JSON to tell "empty body" apart from "no type");
+ *                `request.body()` consumes the real Request, so it must happen at most once.
+ */
+async function validateBody(
+  context: Context,
+  body: HTTPRequestBodyContract | undefined,
+  registry: SchemaRegistry,
+  collect: (source: SchemaSource, result: StandardSchemaV1.Result<unknown>) => void,
+): Promise<void> {
+  if (body === undefined) {
+    return;
+  }
+
+  const declared = Object.keys(body.content);
+  const receivedType = normalizeMediaType(context.request.type);
+  const match =
+    receivedType === undefined
+      ? undefined
+      : declared.find((type) => type.toLowerCase() === receivedType);
+
+  if (receivedType !== undefined && match === undefined) {
+    throw mediaTypeMismatch(declared, context);
+  }
+
+  const value =
+    receivedType === undefined ? await context.request.body('json') : await context.request.body();
+
+  if (value === undefined) {
+    if (body.required) {
+      collect('body', { issues: [{ message: 'request body is required', path: [] }] });
+    }
+    return;
+  }
+  if (match === undefined) {
+    throw mediaTypeMismatch(declared, context);
+  }
+
+  collect('body', await runStandardValidate(registry.resolve(body.content[match].schema), value));
+}
+
+/**
+ * validate - Step factory: reads the route's flat HTTP contract (`meta.request`), resolves each
+ *            declared slot (`params`/`query`/`body`) against `registry`, and either lets the
+ *            request through (`context.provide('valid', ...)` with the validated/coerced values)
+ *            or throws `HttpError(400, 'Validation Failed', { details: { issues } })` - reusing
+ *            the existing `errorBoundary` + `jsonErrorHandler` pipeline rather than shaping its own
+ *            response. A declared-but-mismatched body media type is `HttpError(415)`.
  *
  *            __Registration__: add via `router.addGlobalSteps(validate({ registry }))` on the
  *            top-level app router only (see modules/schema/README.md for why - `addGlobalSteps`
@@ -146,9 +159,10 @@ function validate({ registry }: ValidateOptions): Step {
   }
 
   return async function schemaValidate(this: Context, context: Context) {
-    const schemaMeta = readSchemaMeta(context.route);
+    const contract: HTTPContract | undefined = readContract(context.route);
+    const request = contract?.request;
 
-    if (schemaMeta === undefined) {
+    if (request === undefined) {
       return context.steps.next();
     }
 
@@ -167,28 +181,19 @@ function validate({ registry }: ValidateOptions): Step {
     }
 
     // Cheapest first; body is the only slot that requires an async read.
-    if (schemaMeta.params) {
+    if (request.params) {
       collect(
         'params',
-        await runStandardValidate(
-          registry.resolve(schemaMeta.params),
-          context.request.params ?? {},
-        ),
+        await runStandardValidate(registry.resolve(request.params), context.request.params ?? {}),
       );
     }
-    if (schemaMeta.query) {
+    if (request.query) {
       collect(
         'query',
-        await runStandardValidate(registry.resolve(schemaMeta.query), context.request.query),
+        await runStandardValidate(registry.resolve(request.query), context.request.query),
       );
     }
-    if (schemaMeta.body) {
-      // Only read the body when a body schema was declared - context.request.body() consumes it.
-      collect(
-        'body',
-        await runStandardValidate(registry.resolve(schemaMeta.body), await context.request.body()),
-      );
-    }
+    await validateBody(context, request.body, registry, collect);
 
     if (issues.length) {
       // Single call site for "validation failed" - once D8's ExecutionEvent lands, emit it here.

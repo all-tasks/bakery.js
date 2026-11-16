@@ -61,7 +61,16 @@ router
     context.response.body = { id: context.valid.params.id };
     return context.steps.next();
   })
-  .updateMeta({ id: 'user.get', schema: { params: 'user.id' } });
+  .updateMeta({
+    id: 'user.get',
+    request: { params: 'user.id' },
+    responses: {
+      200: {
+        description: 'The requested user',
+        content: { 'application/json': { schema: 'user.id' } },
+      },
+    },
+  });
 
 router
   .addRoute('POST:/users', async function createUser(context) {
@@ -69,7 +78,18 @@ router
     context.response.body = { created: context.valid.body };
     return context.steps.next();
   })
-  .updateMeta({ id: 'user.create', schema: { body: 'user.create' } });
+  .updateMeta({
+    id: 'user.create',
+    request: {
+      body: { required: true, content: { 'application/json': { schema: 'user.create' } } },
+    },
+    responses: {
+      201: {
+        description: 'The created user',
+        content: { 'application/json': { schema: 'user.create' } },
+      },
+    },
+  });
 
 // Startup-time self-check: catches a typo'd schema id (e.g. 'user.craete') before any request
 // hits it, instead of it surfacing as an opaque 500 on the first real request.
@@ -80,7 +100,9 @@ const bakery = new Bakery({ port });
 
 bakery.addSteps(errorBoundary(jsonErrorHandler), router.routing());
 
-console.info('Schema validation demo: 200 (valid request) then 400 (invalid request).');
+console.info(
+  'Schema validation demo: 200 (valid), 400 (invalid), 400 (missing required body), 415 (wrong media type).',
+);
 
 const okResponse = await fetch(`${host}/api/users/42`);
 console.info(`GET /api/users/42 -> ${okResponse.status}`, await okResponse.json());
@@ -106,6 +128,22 @@ const invalidBodyResponse = await fetch(`${host}/api/users`, {
 console.info(
   `POST /api/users (invalid) -> ${invalidBodyResponse.status}`,
   await invalidBodyResponse.json(),
+);
+
+const missingBodyResponse = await fetch(`${host}/api/users`, { method: 'POST' });
+console.info(
+  `POST /api/users (missing body) -> ${missingBodyResponse.status}`,
+  await missingBodyResponse.json(),
+);
+
+const wrongMediaTypeResponse = await fetch(`${host}/api/users`, {
+  method: 'POST',
+  headers: { 'content-type': 'text/plain' },
+  body: 'Ada',
+});
+console.info(
+  `POST /api/users (text/plain) -> ${wrongMediaTypeResponse.status}`,
+  await wrongMediaTypeResponse.json(),
 );
 
 console.info(`Server is listening at ${host}; press Ctrl+C to stop it.`);

@@ -1,23 +1,72 @@
 // cspell:ignore craete - deliberately misspelled in the doc comment below, as an example typo.
 import type { Route } from '#modules/router';
 
-import type { SchemaRegistry } from './SchemaRegistry';
+import type { HTTPContract, SchemaRef } from './contract.js';
+import { readContract } from './contract.js';
+import type { SchemaRegistry } from './SchemaRegistry.js';
 
 interface AssertSchemaRefsResult {
   total: number;
   withSchema: number;
 }
 
-const SCHEMA_KEYS = ['params', 'query', 'body'] as const;
+interface SchemaReference {
+  /** Human-readable location inside the flat contract, e.g. `meta.request.body.content["application/json"].schema`. */
+  slot: string;
+  id: SchemaRef;
+}
+
+/**
+ * collectRefs - Every schema reference declared by a normalized contract: request params, query
+ *                and body content on one side, every response content schema on the other.
+ *                Response entries without `content` (or content entries without `schema`) declare
+ *                no reference and are skipped - they are still valid contracts.
+ */
+function collectRefs(contract: HTTPContract): SchemaReference[] {
+  const refs: SchemaReference[] = [];
+  const request = contract.request;
+
+  if (request?.params !== undefined) {
+    refs.push({ slot: 'meta.request.params', id: request.params });
+  }
+  if (request?.query !== undefined) {
+    refs.push({ slot: 'meta.request.query', id: request.query });
+  }
+  if (request?.body !== undefined) {
+    for (const [mediaType, entry] of Object.entries(request.body.content)) {
+      refs.push({ slot: `meta.request.body.content["${mediaType}"].schema`, id: entry.schema });
+    }
+  }
+
+  for (const [status, entry] of Object.entries(contract.responses)) {
+    if (entry.content === undefined) {
+      continue;
+    }
+
+    for (const [mediaType, content] of Object.entries(entry.content)) {
+      if (content.schema !== undefined) {
+        refs.push({
+          slot: `meta.responses["${status}"].content["${mediaType}"].schema`,
+          id: content.schema,
+        });
+      }
+    }
+  }
+
+  return refs;
+}
 
 /**
  * assertSchemaRefs - Startup-time self-check: walks `routes` (typically `router.getAllRoutes()`)
- *                     and throws a single `Error` listing every `meta.schema.{params,query,body}`
- *                     reference that does not resolve against `registry`. This is the only
- *                     mitigation for a typo'd schema id (`'user.craete'`) otherwise surfacing only
- *                     at request time, as an opaque 500 for whichever route hits it first - call
- *                     this once during application startup, after all routes and schemas are
- *                     registered. <br><br>
+ *                     and throws a single `Error` listing every flat-contract schema reference
+ *                     (`meta.request.params/query/body.content[...]` and every
+ *                     `meta.responses[...].content[...].schema`) that does not resolve against
+ *                     `registry`. This is the only mitigation for a typo'd schema id
+ *                     (`'user.craete'`) otherwise surfacing only at request time, as an opaque 500
+ *                     for whichever route hits it first - call this once during application
+ *                     startup, after all routes and schemas are registered. The same normalizer as
+ *                     `validate()` is used, so a legacy `meta.schema` or malformed contract fails
+ *                     here too, before a request can hit it. <br><br>
  *
  *                     Kept as a standalone function rather than a `SchemaRegistry` method so the
  *                     registry does not need to depend on `#modules/router`'s `Route` type.
@@ -25,9 +74,9 @@ const SCHEMA_KEYS = ['params', 'query', 'body'] as const;
  * @param {ReadonlyArray<Route>} routes - Routes to check, e.g. `router.getAllRoutes()`.
  * @param {SchemaRegistry} registry - Registry every referenced schema id must resolve against.
  *
- * @returns {AssertSchemaRefsResult} `{ total, withSchema }` - route count and how many declared a
- *          schema - for startup logging (schema coverage visibility), only when every reference
- *          resolved.
+ * @returns {AssertSchemaRefsResult} `{ total, withSchema }` - route count and how many routes
+ *          declared at least one contract schema reference - for startup logging (schema coverage
+ *          visibility), only when every reference resolved.
  */
 function assertSchemaRefs(
   routes: ReadonlyArray<Route>,
@@ -41,32 +90,26 @@ function assertSchemaRefs(
   let withSchema = 0;
 
   routes.forEach((route) => {
-    const meta = route.meta as Record<string, unknown> | undefined;
-    const schema = meta?.schema as Record<string, unknown> | undefined;
+    const contract = readContract(route);
 
-    if (typeof schema !== 'object' || schema === null || Array.isArray(schema)) {
+    if (contract === undefined) {
       return;
     }
 
-    let routeHasSchema = false;
+    const refs = collectRefs(contract);
 
-    SCHEMA_KEYS.forEach((key) => {
-      const id = schema[key];
+    if (refs.length === 0) {
+      return;
+    }
 
-      if (typeof id !== 'string') {
-        return;
-      }
+    withSchema += 1;
 
-      routeHasSchema = true;
-
+    refs.forEach(({ slot, id }) => {
       if (!registry.has(id)) {
-        missing.push(`${route.method} ${route.path} meta.schema.${key} -> "${id}"`);
+        // `Route.path` already includes the method prefix (`GET:/users/:id`).
+        missing.push(`${route.path} ${slot} -> "${id}"`);
       }
     });
-
-    if (routeHasSchema) {
-      withSchema += 1;
-    }
   });
 
   if (missing.length) {

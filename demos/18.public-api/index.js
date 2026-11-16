@@ -31,7 +31,11 @@ router
     context.response.status = 201;
     context.response.body = await posts.create(context.valid.body);
   })
-  .updateMeta({ schema: { body: 'post.create' } });
+  .updateMeta({
+    request: {
+      body: { required: true, content: { 'application/json': { schema: 'post.create' } } },
+    },
+  });
 assert.deepEqual(assertSchemaRefs(router.getAllRoutes(), registry), { total: 1, withSchema: 1 });
 
 try {

@@ -34,14 +34,16 @@ describe('module "schema" - zod v4 conformance', () => {
         context.response.body = { created: context.valid.body };
         return context.steps.next();
       })
-      .updateMeta({ schema: { body: 'user.create' } });
+      .updateMeta({
+        request: { body: { content: { 'application/json': { schema: 'user.create' } } } },
+      });
 
     router
       .addRoute('GET:/users', async function listUsers(context) {
         context.response.body = { page: context.valid.query.page };
         return context.steps.next();
       })
-      .updateMeta({ schema: { query: 'list.query' } });
+      .updateMeta({ request: { query: 'list.query' } });
 
     async function send(req) {
       const context = createContext(req);
@@ -86,7 +88,7 @@ describe('module "schema" - zod v4 conformance', () => {
     );
   });
 
-  test('toJSONSchema() via an injected z.toJSONSchema converter', () => {
+  test('legacy toJSONSchema() via an injected z.toJSONSchema converter is unchanged', () => {
     const registry = new SchemaRegistry({ toJSONSchema: (s) => z.toJSONSchema(s) });
     registry.register('user.id', z.object({ id: z.uuid() }));
 
@@ -94,5 +96,18 @@ describe('module "schema" - zod v4 conformance', () => {
 
     expect(jsonSchema).toMatchObject({ type: 'object' });
     expect(JSON.parse(JSON.stringify(jsonSchema))).toEqual(jsonSchema);
+  });
+
+  test('strict toJSONSchema(id, { io, target }) uses the standard ~standard.jsonSchema exporter', () => {
+    const registry = new SchemaRegistry();
+    registry.register('user.id', z.object({ id: z.uuid() }));
+
+    const input = registry.toJSONSchema('user.id', { io: 'input', target: 'draft-2020-12' });
+
+    expect(input).toMatchObject({
+      $schema: 'https://json-schema.org/draft/2020-12/schema',
+      type: 'object',
+    });
+    expect(JSON.parse(JSON.stringify(input))).toEqual(input);
   });
 });
