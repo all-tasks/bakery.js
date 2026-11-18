@@ -181,7 +181,8 @@ flowchart TD
    405 is only returned when no candidate supports the method.
 4. No node at all produces 404; a node with no usable method produces 405.
 
-`context.route` is the matched `Route`'s read-only proxy. `context.request.params` is a frozen,
+`context.route` is the matched `Route`'s read-only proxy, exposed through a getter-only slot: a
+later step cannot replace it with `context.route = ...`. `context.request.params` is a frozen,
 null-prototype dictionary; wildcard matches add `params['*']`.
 
 Router-level global steps (root node steps) run only for matched routes. A 404/405 skips them and

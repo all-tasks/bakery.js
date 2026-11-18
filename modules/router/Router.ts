@@ -1,9 +1,14 @@
-import type { Context, Step } from '#lib/types';
+import type { Context, RouteView, Step } from '#lib/types';
 
 import scanGlobFiles from './glob.js';
 import Node from './Node.js';
 import Route from './Route.js';
 import validateArgument from './validateArgument.js';
+
+// The `route` slot is defined once per context (getter-only); the WeakMap holds the latest matched
+// proxy so a context can be routed again (tests do this) without redefining a non-configurable
+// property.
+const routeSlots = new WeakMap<object, RouteView>();
 
 /** Constructor options for a router. */
 export interface RouterOptions {
@@ -388,7 +393,16 @@ class Router {
 
         this.response.status = 200;
 
-        this.route = matchedRoute.proxy;
+        // A getter-only slot: `context.route.path = ...` is already blocked by the route proxy,
+        // and this also makes `context.route = ...` unreachable for later steps.
+        routeSlots.set(this, matchedRoute.proxy);
+
+        if (!Object.hasOwn(this, 'route')) {
+          Object.defineProperty(this, 'route', {
+            enumerable: true,
+            get: () => routeSlots.get(this),
+          });
+        }
 
         this.request.params = Object.freeze(matchedParams);
 

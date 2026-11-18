@@ -157,6 +157,39 @@ describe('module "router" - class "Router"', async () => {
     expect(context.steps.after).toHaveBeenCalledWith(everyGet, getUsers);
     expect(context.steps.next).toHaveBeenCalledTimes(1);
   });
+  test('method "routing" exposes a read-only route slot', async () => {
+    const router = new Router({ prefix: '/api' });
+    router.addRoute('GET:/users/:id');
+    const context = {
+      request: {
+        method: 'GET',
+        path: '/api/users/42',
+        params: [],
+      },
+      response: {
+        status: 400,
+      },
+      steps: {
+        after: vi.fn(),
+        next: vi.fn(),
+      },
+    };
+
+    router.routing().apply(context);
+
+    const descriptor = Object.getOwnPropertyDescriptor(context, 'route');
+    expect(descriptor?.enumerable).toBe(true);
+    expect(descriptor?.configurable).toBe(false);
+    expect(typeof descriptor?.get).toBe('function');
+    expect(descriptor?.set).toBeUndefined();
+    expect(context.route.path).toBe('GET:/api/users/:id');
+    expect(() => {
+      context.route = { path: 'fake' };
+    }).toThrow(TypeError);
+    expect(() => {
+      context.route.path = 'mutated';
+    }).toThrow('route is immutable');
+  });
   test('method "routing" backtracking', async () => {
     const router = new Router({ prefix: '/api' });
     router.addRoute('GET:/path/*', () => {});

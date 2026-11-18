@@ -158,7 +158,7 @@ flowchart TD
 3. 若最高优先级的路径候选没有匹配方法，路由会继续尝试剩余的低优先级候选；支持该方法的低优先级路径会胜出。只有当所有候选都不支持该方法时才返回 405。
 4. 完全没有节点返回 404；节点存在但没有可用方法返回 405。
 
-`context.route` 是命中 `Route` 的只读代理。`context.request.params` 是冻结的无原型字典；通配符匹配会写入 `params['*']`。
+`context.route` 是命中 `Route` 的只读代理，并通过 getter-only 槽位暴露：后续步骤不能用 `context.route = ...` 替换它。`context.request.params` 是冻结的无原型字典；通配符匹配会写入 `params['*']`。
 
 路由器级的全局步骤（根节点步骤）只对命中路由的请求执行。404/405 会跳过它们并直接 `steps.next()`，因此这类错误的处理应放在路由器之前注册的步骤里（例如在 `router.routing()` 之前加入 `Bakery` 的步骤）。
 
