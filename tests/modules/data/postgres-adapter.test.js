@@ -7,6 +7,11 @@ import { PostgresTransactionScope } from '../../../modules/data/adapters/postgre
 import Data, { DataError } from '../../../modules/data/index.js';
 
 const url = process.env.DATA_PG_URL ?? 'postgres://bakery:bakery@127.0.0.1:55432/bakery_test';
+
+// External database tests are opt-in: CI sets DATA_PG_URL; a local run without it skips
+// the suite instead of failing to reach a server.
+const hasPostgreSQL = Boolean(process.env.DATA_PG_URL);
+const testPostgres = hasPostgreSQL ? test : test.skip;
 const schemas = new Set();
 const RACE_WORKER = new URL('./postgres-adapter-race.worker.js', import.meta.url);
 const RACE_TIMEOUT = 20_000;
@@ -39,6 +44,7 @@ function createData() {
   return data;
 }
 afterEach(async () => {
+  if (!hasPostgreSQL) return;
   for (const schema of schemas) await admin(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
   schemas.clear();
 });
@@ -123,7 +129,7 @@ async function seedRaceRow() {
   return { schema, row };
 }
 
-test(
+testPostgres(
   'PostgreSQL settles a real two-connection optimistic write race with an observed lock-wait overlap',
   async () => {
     const { schema, row } = await seedRaceRow();
@@ -183,7 +189,7 @@ test(
   RACE_TIMEOUT,
 );
 
-test(
+testPostgres(
   'PostgreSQL strict-serial updates never trip the lock-wait probe, proving it discriminates real overlap',
   async () => {
     const { schema, row } = await seedRaceRow();
@@ -235,61 +241,69 @@ test(
   RACE_TIMEOUT,
 );
 
-test('PostgreSQL catalog uses native column types and verifies drift without DDL repair', async () => {
-  const data = createData();
-  const users = data.model('users', {
-    fields: { enabled: 'boolean', meta: 'json?', score: 'number?', tags: ['string'] },
-  });
-  await data.open();
-  await users.findMany();
-  const columns = await data.native.query(
-    'SELECT column_name, data_type, udt_name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = $1',
-    ['users'],
-  );
-  expect(columns).toEqual(
-    expect.arrayContaining([
-      expect.objectContaining({ column_name: 'enabled', data_type: 'boolean' }),
-      expect.objectContaining({ column_name: 'meta', data_type: 'jsonb' }),
-      expect.objectContaining({ column_name: 'score', data_type: 'double precision' }),
-      expect.objectContaining({ column_name: 'tags', udt_name: '_text' }),
-    ]),
-  );
-  await data.close();
-  const drifted = new Data({
-    name: 'drift',
-    dialect: 'postgres',
-    url,
-    options: { schema: [...schemas][0] },
-  });
-  const driftedUsers = drifted.model('users', {
-    fields: { enabled: 'string', meta: 'json?', score: 'number?', tags: ['string'] },
-  });
-  await drifted.open();
-  await expect(driftedUsers.findMany()).rejects.toMatchObject({ code: 'schema_drift' });
-  await drifted.close();
-});
+testPostgres(
+  'PostgreSQL catalog uses native column types and verifies drift without DDL repair',
+  async () => {
+    const data = createData();
+    const users = data.model('users', {
+      fields: { enabled: 'boolean', meta: 'json?', score: 'number?', tags: ['string'] },
+    });
+    await data.open();
+    await users.findMany();
+    const columns = await data.native.query(
+      'SELECT column_name, data_type, udt_name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = $1',
+      ['users'],
+    );
+    expect(columns).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ column_name: 'enabled', data_type: 'boolean' }),
+        expect.objectContaining({ column_name: 'meta', data_type: 'jsonb' }),
+        expect.objectContaining({ column_name: 'score', data_type: 'double precision' }),
+        expect.objectContaining({ column_name: 'tags', udt_name: '_text' }),
+      ]),
+    );
+    await data.close();
+    const drifted = new Data({
+      name: 'drift',
+      dialect: 'postgres',
+      url,
+      options: { schema: [...schemas][0] },
+    });
+    const driftedUsers = drifted.model('users', {
+      fields: { enabled: 'string', meta: 'json?', score: 'number?', tags: ['string'] },
+    });
+    await drifted.open();
+    await expect(driftedUsers.findMany()).rejects.toMatchObject({ code: 'schema_drift' });
+    await drifted.close();
+  },
+);
 
-test('PostgreSQL native transactions keep a client-scoped value and release it after rollback', async () => {
-  const data = createData();
-  await data.open();
-  await data.native.run('CREATE TABLE native_probe (value text)');
-  await expect(
-    data.native.transaction(async (tx) => {
-      await tx.run('INSERT INTO native_probe VALUES ($1)', ['rollback']);
-      throw new Error('rollback');
-    }),
-  ).rejects.toThrow('rollback');
-  expect(await data.native.query('SELECT value FROM native_probe')).toEqual([]);
-  const value = await data.native.transaction(async (tx) => {
-    await tx.run('INSERT INTO native_probe VALUES ($1)', ['commit']);
-    return (await tx.query('SELECT value FROM native_probe'))[0]?.value;
-  });
-  expect(value).toBe('commit');
-  expect(await data.native.query('SELECT value FROM native_probe')).toEqual([{ value: 'commit' }]);
-  await data.close();
-});
+testPostgres(
+  'PostgreSQL native transactions keep a client-scoped value and release it after rollback',
+  async () => {
+    const data = createData();
+    await data.open();
+    await data.native.run('CREATE TABLE native_probe (value text)');
+    await expect(
+      data.native.transaction(async (tx) => {
+        await tx.run('INSERT INTO native_probe VALUES ($1)', ['rollback']);
+        throw new Error('rollback');
+      }),
+    ).rejects.toThrow('rollback');
+    expect(await data.native.query('SELECT value FROM native_probe')).toEqual([]);
+    const value = await data.native.transaction(async (tx) => {
+      await tx.run('INSERT INTO native_probe VALUES ($1)', ['commit']);
+      return (await tx.query('SELECT value FROM native_probe'))[0]?.value;
+    });
+    expect(value).toBe('commit');
+    expect(await data.native.query('SELECT value FROM native_probe')).toEqual([
+      { value: 'commit' },
+    ]);
+    await data.close();
+  },
+);
 
-test('PostgreSQL native transactions roll back model commands', async () => {
+testPostgres('PostgreSQL native transactions roll back model commands', async () => {
   const data = createData();
   const users = data.model('users', { fields: { name: 'string' } });
   await data.open();
@@ -304,7 +318,7 @@ test('PostgreSQL native transactions roll back model commands', async () => {
   await data.close();
 });
 
-test('PostgreSQL native transactions commit model commands', async () => {
+testPostgres('PostgreSQL native transactions commit model commands', async () => {
   const data = createData();
   const users = data.model('users', { fields: { name: 'string' } });
   await data.open();
@@ -316,35 +330,38 @@ test('PostgreSQL native transactions commit model commands', async () => {
   await data.close();
 });
 
-test('PostgreSQL schema verification rejects a missing declared index without repairing it', async () => {
-  const data = createData();
-  const users = data.model('users', {
-    fields: { name: 'string' },
-    indexes: [{ fields: ['name'] }],
-  });
-  await data.open();
-  await users.findMany();
-  const indexName = await declaredIndexName(data, 'users');
-  await data.native.run(`DROP INDEX "${indexName}"`);
-  const schema = [...schemas][0];
-  await data.close();
-  const drifted = new Data({ name: 'drift', dialect: 'postgres', url, options: { schema } });
-  const driftedUsers = drifted.model('users', {
-    fields: { name: 'string' },
-    indexes: [{ fields: ['name'] }],
-  });
-  await drifted.open();
-  await expect(driftedUsers.findMany()).rejects.toMatchObject({ code: 'schema_drift' });
-  expect(
-    await drifted.native.query(
-      'SELECT 1 FROM pg_indexes WHERE schemaname = current_schema() AND indexname = $1',
-      [indexName],
-    ),
-  ).toEqual([]);
-  await drifted.close();
-});
+testPostgres(
+  'PostgreSQL schema verification rejects a missing declared index without repairing it',
+  async () => {
+    const data = createData();
+    const users = data.model('users', {
+      fields: { name: 'string' },
+      indexes: [{ fields: ['name'] }],
+    });
+    await data.open();
+    await users.findMany();
+    const indexName = await declaredIndexName(data, 'users');
+    await data.native.run(`DROP INDEX "${indexName}"`);
+    const schema = [...schemas][0];
+    await data.close();
+    const drifted = new Data({ name: 'drift', dialect: 'postgres', url, options: { schema } });
+    const driftedUsers = drifted.model('users', {
+      fields: { name: 'string' },
+      indexes: [{ fields: ['name'] }],
+    });
+    await drifted.open();
+    await expect(driftedUsers.findMany()).rejects.toMatchObject({ code: 'schema_drift' });
+    expect(
+      await drifted.native.query(
+        'SELECT 1 FROM pg_indexes WHERE schemaname = current_schema() AND indexname = $1',
+        [indexName],
+      ),
+    ).toEqual([]);
+    await drifted.close();
+  },
+);
 
-test('PostgreSQL schema verification rejects declared index uniqueness drift', async () => {
+testPostgres('PostgreSQL schema verification rejects declared index uniqueness drift', async () => {
   const data = createData();
   const users = data.model('users', {
     fields: { name: 'string' },
@@ -373,7 +390,7 @@ test('PostgreSQL schema verification rejects declared index uniqueness drift', a
   await drifted.close();
 });
 
-test('PostgreSQL schema verification rejects declared index field drift', async () => {
+testPostgres('PostgreSQL schema verification rejects declared index field drift', async () => {
   const data = createData();
   const users = data.model('users', {
     fields: { name: 'string', alias: 'string' },
@@ -402,7 +419,7 @@ test('PostgreSQL schema verification rejects declared index field drift', async 
   await drifted.close();
 });
 
-test('PostgreSQL error mapper preserves the SQLSTATE cause', async () => {
+testPostgres('PostgreSQL error mapper preserves the SQLSTATE cause', async () => {
   const data = createData();
   const users = data.model('users', {
     fields: { name: 'string' },
@@ -416,35 +433,38 @@ test('PostgreSQL error mapper preserves the SQLSTATE cause', async () => {
   await data.close();
 });
 
-test('PostgreSQL reopens a long composite-index declaration and retains drift detection', async () => {
-  const data = createData();
-  const definition = {
-    fields: { createdAtBucket: 'string', organizationId: 'string' },
-    indexes: [{ fields: ['organizationId', 'createdAtBucket'], unique: true }],
-    storage: 'notificationSubscription',
-  };
-  const model = data.model('subscriptions', definition);
-  await data.open();
-  await model.findMany();
-  const indexName = await declaredIndexName(data, definition.storage);
-  expect(Buffer.byteLength(indexName)).toBeLessThanOrEqual(63);
-  const schema = [...schemas][0];
-  await data.close();
+testPostgres(
+  'PostgreSQL reopens a long composite-index declaration and retains drift detection',
+  async () => {
+    const data = createData();
+    const definition = {
+      fields: { createdAtBucket: 'string', organizationId: 'string' },
+      indexes: [{ fields: ['organizationId', 'createdAtBucket'], unique: true }],
+      storage: 'notificationSubscription',
+    };
+    const model = data.model('subscriptions', definition);
+    await data.open();
+    await model.findMany();
+    const indexName = await declaredIndexName(data, definition.storage);
+    expect(Buffer.byteLength(indexName)).toBeLessThanOrEqual(63);
+    const schema = [...schemas][0];
+    await data.close();
 
-  const reopened = new Data({ name: 'reopened', dialect: 'postgres', url, options: { schema } });
-  const reopenedModel = reopened.model('subscriptions', definition);
-  await reopened.open();
-  expect(await reopenedModel.findMany()).toEqual([]);
-  await reopened.native.run(`DROP INDEX "${indexName}"`);
-  await reopened.close();
-  const drifted = new Data({ name: 'drifted', dialect: 'postgres', url, options: { schema } });
-  const driftedModel = drifted.model('subscriptions', definition);
-  await drifted.open();
-  await expect(driftedModel.findMany()).rejects.toMatchObject({ code: 'schema_drift' });
-  await drifted.close();
-});
+    const reopened = new Data({ name: 'reopened', dialect: 'postgres', url, options: { schema } });
+    const reopenedModel = reopened.model('subscriptions', definition);
+    await reopened.open();
+    expect(await reopenedModel.findMany()).toEqual([]);
+    await reopened.native.run(`DROP INDEX "${indexName}"`);
+    await reopened.close();
+    const drifted = new Data({ name: 'drifted', dialect: 'postgres', url, options: { schema } });
+    const driftedModel = drifted.model('subscriptions', definition);
+    await drifted.open();
+    await expect(driftedModel.findMany()).rejects.toMatchObject({ code: 'schema_drift' });
+    await drifted.close();
+  },
+);
 
-test('PostgreSQL rejects schema options that are not bare identifiers', async () => {
+testPostgres('PostgreSQL rejects schema options that are not bare identifiers', async () => {
   const data = new Data({
     name: 'unsafe-schema',
     dialect: 'postgres',
@@ -458,7 +478,7 @@ test('PostgreSQL rejects schema options that are not bare identifiers', async ()
   await data.close();
 });
 
-test('PostgreSQL decode rejects a stored null for a non-nullable field', () => {
+testPostgres('PostgreSQL decode rejects a stored null for a non-nullable field', () => {
   expect(() =>
     decodeRow(
       { name: { base: 'string', isArray: false, name: 'name', nullable: false } },
@@ -467,7 +487,7 @@ test('PostgreSQL decode rejects a stored null for a non-nullable field', () => {
   ).toThrow(DataError);
 });
 
-test('PostgreSQL retains the operation error when rollback also fails', async () => {
+testPostgres('PostgreSQL retains the operation error when rollback also fails', async () => {
   const operationError = new Error('operation failed');
   const rollbackError = Object.assign(new Error('rollback failed'), { code: 'XX000' });
   const client = {
@@ -493,30 +513,34 @@ test('PostgreSQL retains the operation error when rollback also fails', async ()
   expect(error.cause.errors).toEqual([operationError, rollbackError]);
 });
 
-test('PostgreSQL missing-driver failure is a DataError with the installation command', async () => {
-  const packagePath = fileURLToPath(new URL('../../../node_modules/pg', import.meta.url));
-  const hiddenPath = `${packagePath}-data-missing-${crypto.randomUUID()}`;
-  try {
-    renameSync(packagePath, hiddenPath);
-    const entry = new URL('../../../modules/data/adapters/postgres/open.ts', import.meta.url).href;
-    const script = `import { openPostgresSession } from ${JSON.stringify(entry)};
+testPostgres(
+  'PostgreSQL missing-driver failure is a DataError with the installation command',
+  async () => {
+    const packagePath = fileURLToPath(new URL('../../../node_modules/pg', import.meta.url));
+    const hiddenPath = `${packagePath}-data-missing-${crypto.randomUUID()}`;
+    try {
+      renameSync(packagePath, hiddenPath);
+      const entry = new URL('../../../modules/data/adapters/postgres/open.ts', import.meta.url)
+        .href;
+      const script = `import { openPostgresSession } from ${JSON.stringify(entry)};
 try { await openPostgresSession({ name: 'missing', dialect: 'postgres', url: 'postgres://ignored' }); }
 catch (error) { console.log(JSON.stringify({ code: error.code, name: error.constructor.name, message: error.message, cause: error.cause?.constructor?.name })); }`;
-    const child = Bun.spawn({
-      cmd: [process.execPath, '--eval', script],
-      stdout: 'pipe',
-      stderr: 'pipe',
-    });
-    const output = await new Response(child.stdout).text();
-    const errorOutput = await new Response(child.stderr).text();
-    expect({ exitCode: await child.exited, errorOutput, output }).toMatchObject({ exitCode: 0 });
-    expect(JSON.parse(output)).toMatchObject({
-      code: 'unsupported',
-      name: 'DataError',
-      message: expect.stringContaining('bun add pg'),
-      cause: expect.any(String),
-    });
-  } finally {
-    renameSync(hiddenPath, packagePath);
-  }
-});
+      const child = Bun.spawn({
+        cmd: [process.execPath, '--eval', script],
+        stdout: 'pipe',
+        stderr: 'pipe',
+      });
+      const output = await new Response(child.stdout).text();
+      const errorOutput = await new Response(child.stderr).text();
+      expect({ exitCode: await child.exited, errorOutput, output }).toMatchObject({ exitCode: 0 });
+      expect(JSON.parse(output)).toMatchObject({
+        code: 'unsupported',
+        name: 'DataError',
+        message: expect.stringContaining('bun add pg'),
+        cause: expect.any(String),
+      });
+    } finally {
+      renameSync(hiddenPath, packagePath);
+    }
+  },
+);

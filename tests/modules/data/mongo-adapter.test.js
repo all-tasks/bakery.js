@@ -7,6 +7,11 @@ import { mongoError } from '../../../modules/data/adapters/mongo/errors.js';
 import Data, { DataError } from '../../../modules/data/index.js';
 
 const url = process.env.DATA_MONGO_URL ?? 'mongodb://127.0.0.1:27017';
+
+// External database tests are opt-in: CI sets DATA_MONGO_URL; a local run without it skips
+// the suite instead of failing to reach a server.
+const hasMongo = Boolean(process.env.DATA_MONGO_URL);
+const testMongo = hasMongo ? test : test.skip;
 const SCHEMA_COLLECTION = '__data_schema';
 const RACE_TIMEOUT = 20_000;
 const RACE_WORKER = new URL('./mongo-adapter-race.worker.js', import.meta.url);
@@ -33,6 +38,7 @@ async function admin(database, fn) {
 }
 
 afterEach(async () => {
+  if (!hasMongo) return;
   for (const database of databases) {
     await admin(database, (data) => data.native.command({ dropDatabase: 1 })).catch(() => {});
   }
@@ -53,32 +59,35 @@ async function declaredIndexName(data, storage) {
 // whole story" test below for the adversarial probe this coverage exists to back up.
 // -------------------------------------------------------------------------------------------
 
-test('MongoDB schema verification rejects a missing declared index without repairing it', async () => {
-  const data = createData();
-  const users = data.model('users', {
-    fields: { name: 'string' },
-    indexes: [{ fields: ['name'] }],
-  });
-  await data.open();
-  await users.findMany();
-  const indexName = await declaredIndexName(data, 'users');
-  await data.native.collection('users').dropIndex(indexName);
-  const database = [...databases][0];
-  await data.close();
+testMongo(
+  'MongoDB schema verification rejects a missing declared index without repairing it',
+  async () => {
+    const data = createData();
+    const users = data.model('users', {
+      fields: { name: 'string' },
+      indexes: [{ fields: ['name'] }],
+    });
+    await data.open();
+    await users.findMany();
+    const indexName = await declaredIndexName(data, 'users');
+    await data.native.collection('users').dropIndex(indexName);
+    const database = [...databases][0];
+    await data.close();
 
-  const drifted = new Data({ name: 'drift', dialect: 'mongo', url, database });
-  const driftedUsers = drifted.model('users', {
-    fields: { name: 'string' },
-    indexes: [{ fields: ['name'] }],
-  });
-  await drifted.open();
-  await expect(driftedUsers.findMany()).rejects.toMatchObject({ code: 'schema_drift' });
-  const indexes = await drifted.native.collection('users').listIndexes().toArray();
-  expect(indexes.find((index) => index.name === indexName)).toBeUndefined();
-  await drifted.close();
-});
+    const drifted = new Data({ name: 'drift', dialect: 'mongo', url, database });
+    const driftedUsers = drifted.model('users', {
+      fields: { name: 'string' },
+      indexes: [{ fields: ['name'] }],
+    });
+    await drifted.open();
+    await expect(driftedUsers.findMany()).rejects.toMatchObject({ code: 'schema_drift' });
+    const indexes = await drifted.native.collection('users').listIndexes().toArray();
+    expect(indexes.find((index) => index.name === indexName)).toBeUndefined();
+    await drifted.close();
+  },
+);
 
-test('MongoDB schema verification rejects declared index uniqueness drift', async () => {
+testMongo('MongoDB schema verification rejects declared index uniqueness drift', async () => {
   const data = createData();
   const users = data.model('users', {
     fields: { name: 'string' },
@@ -108,7 +117,7 @@ test('MongoDB schema verification rejects declared index uniqueness drift', asyn
   await drifted.close();
 });
 
-test('MongoDB schema verification rejects declared index field drift', async () => {
+testMongo('MongoDB schema verification rejects declared index field drift', async () => {
   const data = createData();
   const users = data.model('users', {
     fields: { alias: 'string', name: 'string' },
@@ -141,24 +150,27 @@ test('MongoDB schema verification rejects declared index field drift', async () 
 // `CREATE TABLE` always starts from zero rows, but a MongoDB collection can already hold data
 // (written through the native escape hatch, or left over from a prior application) before any
 // model ever declares a schema for it.
-test('MongoDB recovers from a failed first schema preparation instead of leaving a permanent half-state', async () => {
-  const data = createData();
-  await data.open();
-  await data.native.collection('accounts').insertMany([
-    { _id: 'dup-a', email: 'dup@example.com' },
-    { _id: 'dup-b', email: 'dup@example.com' },
-  ]);
-  const accounts = data.model('accounts', {
-    fields: { email: 'string' },
-    indexes: [{ fields: ['email'], unique: true }],
-  });
-  await expect(accounts.findMany()).rejects.toMatchObject({ code: 'unique_violation' });
-  const schemaDoc = await data.native.collection(SCHEMA_COLLECTION).findOne({ _id: 'accounts' });
-  expect(schemaDoc).toBeNull();
-  await data.native.collection('accounts').deleteMany({});
-  await expect(accounts.findMany()).resolves.toEqual([]);
-  await data.close();
-});
+testMongo(
+  'MongoDB recovers from a failed first schema preparation instead of leaving a permanent half-state',
+  async () => {
+    const data = createData();
+    await data.open();
+    await data.native.collection('accounts').insertMany([
+      { _id: 'dup-a', email: 'dup@example.com' },
+      { _id: 'dup-b', email: 'dup@example.com' },
+    ]);
+    const accounts = data.model('accounts', {
+      fields: { email: 'string' },
+      indexes: [{ fields: ['email'], unique: true }],
+    });
+    await expect(accounts.findMany()).rejects.toMatchObject({ code: 'unique_violation' });
+    const schemaDoc = await data.native.collection(SCHEMA_COLLECTION).findOne({ _id: 'accounts' });
+    expect(schemaDoc).toBeNull();
+    await data.native.collection('accounts').deleteMany({});
+    await expect(accounts.findMany()).resolves.toEqual([]);
+    await data.close();
+  },
+);
 
 // W-1: two callers racing to `prepare()` the identical declared shape for the first time must both
 // succeed - `establishSchema()` treats a duplicate-key failure on the metadata document's own
@@ -168,25 +180,28 @@ test('MongoDB recovers from a failed first schema preparation instead of leaving
 // header). This is a genuine two-connection race - two separate `Data`/`MongoClient` sessions
 // dispatched with `Promise.all`, not two `Promise`s whose synchronous prelude runs sequentially on
 // one event loop - run ten times to make a flaky pass unlikely to slip through.
-test('MongoDB concurrent first schema preparation is idempotent, not a race one side loses', async () => {
-  const database = databaseName();
-  databases.add(database);
-  for (let attempt = 0; attempt < 10; attempt += 1) {
-    const left = new Data({ name: 'left', dialect: 'mongo', url, database });
-    const right = new Data({ name: 'right', dialect: 'mongo', url, database });
-    const leftUsers = left.model('users', { fields: { email: 'string?' } });
-    const rightUsers = right.model('users', { fields: { email: 'string?' } });
-    await Promise.all([left.open(), right.open()]);
-    const [leftResult, rightResult] = await Promise.all([
-      leftUsers.findMany(),
-      rightUsers.findMany(),
-    ]);
-    expect(leftResult).toEqual([]);
-    expect(rightResult).toEqual([]);
-    await Promise.all([left.close(), right.close()]);
-    await admin(database, (data) => data.native.command({ dropDatabase: 1 }));
-  }
-});
+testMongo(
+  'MongoDB concurrent first schema preparation is idempotent, not a race one side loses',
+  async () => {
+    const database = databaseName();
+    databases.add(database);
+    for (let attempt = 0; attempt < 10; attempt += 1) {
+      const left = new Data({ name: 'left', dialect: 'mongo', url, database });
+      const right = new Data({ name: 'right', dialect: 'mongo', url, database });
+      const leftUsers = left.model('users', { fields: { email: 'string?' } });
+      const rightUsers = right.model('users', { fields: { email: 'string?' } });
+      await Promise.all([left.open(), right.open()]);
+      const [leftResult, rightResult] = await Promise.all([
+        leftUsers.findMany(),
+        rightUsers.findMany(),
+      ]);
+      expect(leftResult).toEqual([]);
+      expect(rightResult).toEqual([]);
+      await Promise.all([left.close(), right.close()]);
+      await admin(database, (data) => data.native.command({ dropDatabase: 1 }));
+    }
+  },
+);
 
 // Adversarial probe (task brief §7, question ②): is D-2 self-certifying - does the metadata
 // document merely check itself? Answer: partially. `indexProblems()` cross-checks MongoDB's own
@@ -198,68 +213,71 @@ test('MongoDB concurrent first schema preparation is idempotent, not a race one 
 // (re-)creates a missing index rather than rejecting it - neither dimension is drift-proof against
 // metadata loss, only against metadata being present but wrong. See README.md's note on not
 // deleting `__data_schema` documents by hand.
-test('losing the schema metadata document entirely re-baselines both field and index drift, not just fields', async () => {
-  const data = createData();
-  const users = data.model('users', {
-    fields: { name: 'string' },
-    indexes: [{ fields: ['name'] }],
-  });
-  await data.open();
-  await users.findMany();
-  const indexName = await declaredIndexName(data, 'users');
-  await data.close();
-  const database = [...databases][0];
+testMongo(
+  'losing the schema metadata document entirely re-baselines both field and index drift, not just fields',
+  async () => {
+    const data = createData();
+    const users = data.model('users', {
+      fields: { name: 'string' },
+      indexes: [{ fields: ['name'] }],
+    });
+    await data.open();
+    await users.findMany();
+    const indexName = await declaredIndexName(data, 'users');
+    await data.close();
+    const database = [...databases][0];
 
-  // Field-drift branch: corrupt the metadata (simulating a buggy/forged implementation that never
-  // persisted the real declaration), then reopen with an incompatible field type. No live field
-  // catalog exists to catch this - `ensure()` treats a missing document as first use and silently
-  // accepts the new declaration as the fresh baseline.
-  await admin(database, (adminData) =>
-    adminData.native.collection(SCHEMA_COLLECTION).deleteOne({ _id: 'users' }),
-  );
-  const rebaselined = new Data({ name: 'rebaseline', dialect: 'mongo', url, database });
-  const rebaselinedUsers = rebaselined.model('users', { fields: { name: 'number' } });
-  await rebaselined.open();
-  await expect(rebaselinedUsers.findMany()).resolves.toEqual([]);
-  await rebaselined.close();
+    // Field-drift branch: corrupt the metadata (simulating a buggy/forged implementation that never
+    // persisted the real declaration), then reopen with an incompatible field type. No live field
+    // catalog exists to catch this - `ensure()` treats a missing document as first use and silently
+    // accepts the new declaration as the fresh baseline.
+    await admin(database, (adminData) =>
+      adminData.native.collection(SCHEMA_COLLECTION).deleteOne({ _id: 'users' }),
+    );
+    const rebaselined = new Data({ name: 'rebaseline', dialect: 'mongo', url, database });
+    const rebaselinedUsers = rebaselined.model('users', { fields: { name: 'number' } });
+    await rebaselined.open();
+    await expect(rebaselinedUsers.findMany()).resolves.toEqual([]);
+    await rebaselined.close();
 
-  // Index-drift branch: restore metadata to the original declaration, drop the live index, and
-  // delete metadata again - the live catalog check still fires independently of the metadata state.
-  await admin(database, (adminData) =>
-    adminData.native.collection(SCHEMA_COLLECTION).replaceOne(
-      { _id: 'users' },
-      {
-        _id: 'users',
-        fields: { name: { base: 'string', isArray: false, nullable: false } },
-        indexes: [{ fields: ['name'], unique: false }],
-      },
-      { upsert: true },
-    ),
-  );
-  await admin(database, (adminData) => adminData.native.collection('users').dropIndex(indexName));
-  await admin(database, (adminData) =>
-    adminData.native.collection(SCHEMA_COLLECTION).deleteOne({ _id: 'users' }),
-  );
-  const stillCaught = new Data({ name: 'still-caught', dialect: 'mongo', url, database });
-  const stillCaughtUsers = stillCaught.model('users', {
-    fields: { name: 'string' },
-    indexes: [{ fields: ['name'] }],
-  });
-  await stillCaught.open();
-  // With no metadata document to compare against, this is a first-use path exactly like the
-  // field-drift branch above: the missing index is silently (re-)created rather than rejected. Both
-  // branches landing on "resolves cleanly" is the point - metadata loss re-baselines fields *and*
-  // indexes alike, which is why the three drift tests above (metadata left intact) are what actually
-  // carries the "independent of self-report" claim, not this test.
-  await expect(stillCaughtUsers.findMany()).resolves.toEqual([]);
-  await stillCaught.close();
-});
+    // Index-drift branch: restore metadata to the original declaration, drop the live index, and
+    // delete metadata again - the live catalog check still fires independently of the metadata state.
+    await admin(database, (adminData) =>
+      adminData.native.collection(SCHEMA_COLLECTION).replaceOne(
+        { _id: 'users' },
+        {
+          _id: 'users',
+          fields: { name: { base: 'string', isArray: false, nullable: false } },
+          indexes: [{ fields: ['name'], unique: false }],
+        },
+        { upsert: true },
+      ),
+    );
+    await admin(database, (adminData) => adminData.native.collection('users').dropIndex(indexName));
+    await admin(database, (adminData) =>
+      adminData.native.collection(SCHEMA_COLLECTION).deleteOne({ _id: 'users' }),
+    );
+    const stillCaught = new Data({ name: 'still-caught', dialect: 'mongo', url, database });
+    const stillCaughtUsers = stillCaught.model('users', {
+      fields: { name: 'string' },
+      indexes: [{ fields: ['name'] }],
+    });
+    await stillCaught.open();
+    // With no metadata document to compare against, this is a first-use path exactly like the
+    // field-drift branch above: the missing index is silently (re-)created rather than rejected. Both
+    // branches landing on "resolves cleanly" is the point - metadata loss re-baselines fields *and*
+    // indexes alike, which is why the three drift tests above (metadata left intact) are what actually
+    // carries the "independent of self-report" claim, not this test.
+    await expect(stillCaughtUsers.findMany()).resolves.toEqual([]);
+    await stillCaught.close();
+  },
+);
 
 // -------------------------------------------------------------------------------------------
 // D-5: `starts_with` escapes real regex metacharacters, not just SQL LIKE wildcards.
 // -------------------------------------------------------------------------------------------
 
-test('MongoDB starts_with escapes regex metacharacters in the operand', async () => {
+testMongo('MongoDB starts_with escapes regex metacharacters in the operand', async () => {
   const data = createData();
   const users = data.model('users', { fields: { name: 'string' } });
   await data.open();
@@ -284,7 +302,7 @@ test('MongoDB starts_with escapes regex metacharacters in the operand', async ()
 // D-6: driver error -> portable DataErrorCode mapping and identity.
 // -------------------------------------------------------------------------------------------
 
-test('MongoDB error mapper classifies driver failures by code/name', () => {
+testMongo('MongoDB error mapper classifies driver failures by code/name', () => {
   expect(mongoError({ code: 11000 })).toMatchObject({ code: 'unique_violation' });
   for (const name of [
     'MongoNetworkError',
@@ -314,7 +332,7 @@ test('MongoDB error mapper classifies driver failures by code/name', () => {
   }
 });
 
-test('MongoDB unique-index violations preserve the driver error code as cause', async () => {
+testMongo('MongoDB unique-index violations preserve the driver error code as cause', async () => {
   const data = createData();
   const users = data.model('users', {
     fields: { name: 'string' },
@@ -333,7 +351,7 @@ test('MongoDB unique-index violations preserve the driver error code as cause', 
 // stays exactly representable for every integer well within float64's 2^53 exact range, but that
 // is worth proving empirically rather than assuming - a real sequence of ~100 increments, compared
 // with strict `===`, not a tolerance-based comparison.
-test('MongoDB revision increments stay exact integers across ~100 real updates', async () => {
+testMongo('MongoDB revision increments stay exact integers across ~100 real updates', async () => {
   const data = createData();
   const users = data.model('users', { fields: { name: 'string' } });
   await data.open();
@@ -350,7 +368,7 @@ test('MongoDB revision increments stay exact integers across ~100 real updates',
   await data.close();
 });
 
-test('MongoDB decode rejects a stored null for a non-nullable field', () => {
+testMongo('MongoDB decode rejects a stored null for a non-nullable field', () => {
   expect(() =>
     decodeRow(
       { name: { base: 'string', isArray: false, name: 'name', nullable: false } },
@@ -364,37 +382,40 @@ test('MongoDB decode rejects a stored null for a non-nullable field', () => {
 // ever store in the first place. A value written through the native escape hatch (bypassing the
 // portable write path's own validation entirely) must still be rejected on the way *out*, not cast
 // through as if it were a legal `json`/`number` value.
-test('MongoDB decode rejects native BSON values outside the portable value contract', async () => {
-  const data = createData();
-  const users = data.model('users', { fields: { meta: 'json?', score: 'number?' } });
-  await data.open();
-  await users.findMany();
-  await data.native.collection('users').insertOne({
-    _id: 'native-date',
-    createdAt: 0,
-    meta: new Date(),
-    revision: 1,
-    score: null,
-    updatedAt: 0,
-  });
-  await expect(users.findById('native-date')).rejects.toMatchObject({ code: 'invalid_data' });
-  await data.native.collection('users').insertOne({
-    _id: 'native-infinity',
-    createdAt: 0,
-    meta: null,
-    revision: 1,
-    score: Number.POSITIVE_INFINITY,
-    updatedAt: 0,
-  });
-  await expect(users.findById('native-infinity')).rejects.toMatchObject({ code: 'invalid_data' });
-  await data.close();
-});
+testMongo(
+  'MongoDB decode rejects native BSON values outside the portable value contract',
+  async () => {
+    const data = createData();
+    const users = data.model('users', { fields: { meta: 'json?', score: 'number?' } });
+    await data.open();
+    await users.findMany();
+    await data.native.collection('users').insertOne({
+      _id: 'native-date',
+      createdAt: 0,
+      meta: new Date(),
+      revision: 1,
+      score: null,
+      updatedAt: 0,
+    });
+    await expect(users.findById('native-date')).rejects.toMatchObject({ code: 'invalid_data' });
+    await data.native.collection('users').insertOne({
+      _id: 'native-infinity',
+      createdAt: 0,
+      meta: null,
+      revision: 1,
+      score: Number.POSITIVE_INFINITY,
+      updatedAt: 0,
+    });
+    await expect(users.findById('native-infinity')).rejects.toMatchObject({ code: 'invalid_data' });
+    await data.close();
+  },
+);
 
 // -------------------------------------------------------------------------------------------
 // D-7: managed native facade - `collection()`/`command()`.
 // -------------------------------------------------------------------------------------------
 
-test('MongoDB native facade validates its own arguments synchronously', async () => {
+testMongo('MongoDB native facade validates its own arguments synchronously', async () => {
   const data = createData();
   await data.open();
   expect(() => data.native.collection('')).toThrow(TypeError);
@@ -404,25 +425,28 @@ test('MongoDB native facade validates its own arguments synchronously', async ()
   await data.close();
 });
 
-test('MongoDB native collection() hands back the live driver collection and command() runs real commands', async () => {
-  const data = createData();
-  const users = data.model('users', { fields: { name: 'string' } });
-  await data.open();
-  await users.findMany();
-  await data.native
-    .collection('users')
-    .insertOne({ _id: 'native-1', createdAt: 0, name: 'native', revision: 1, updatedAt: 0 });
-  expect(await users.findById('native-1')).toMatchObject({ name: 'native' });
-  expect(await data.native.command({ ping: 1 })).toMatchObject({ ok: 1 });
-  await expect(data.native.command({ noSuchCommand: 1 })).rejects.toBeInstanceOf(DataError);
-  await data.close();
-});
+testMongo(
+  'MongoDB native collection() hands back the live driver collection and command() runs real commands',
+  async () => {
+    const data = createData();
+    const users = data.model('users', { fields: { name: 'string' } });
+    await data.open();
+    await users.findMany();
+    await data.native
+      .collection('users')
+      .insertOne({ _id: 'native-1', createdAt: 0, name: 'native', revision: 1, updatedAt: 0 });
+    expect(await users.findById('native-1')).toMatchObject({ name: 'native' });
+    expect(await data.native.command({ ping: 1 })).toMatchObject({ ok: 1 });
+    await expect(data.native.command({ noSuchCommand: 1 })).rejects.toBeInstanceOf(DataError);
+    await data.close();
+  },
+);
 
 // B-6/R-6: `data.native.collection(name)` is synchronous and hands back the live driver handle
 // directly - a caller holding onto that reference past `close()` must still be gated exactly like a
 // fresh `data.native.collection(name)` call would be, not reach the raw driver unprotected (see
 // `internal/managedNative.ts`'s `ManagedMongoNative#gated()`).
-test('MongoDB cached native collection() handle stays gated after close()', async () => {
+testMongo('MongoDB cached native collection() handle stays gated after close()', async () => {
   const data = createData();
   const users = data.model('users', { fields: { name: 'string' } });
   await data.open();
@@ -458,30 +482,33 @@ test('MongoDB cached native collection() handle stays gated after close()', asyn
 // covers. This proves both that the cursor itself is still handed back synchronously and that every
 // way of driving it to a result after `close()` - direct, chained, or via a second cached handle -
 // still ends in a `DataError('not_connected')`, never a raw error.
-test('MongoDB cached native collection() cursor methods stay gated and chainable after close()', async () => {
-  const data = createData();
-  const users = data.model('users', { fields: { name: 'string' } });
-  await data.open();
-  await users.findMany();
-  const cachedCollection = data.native.collection('users');
-  const cachedForIndexes = data.native.collection('users');
-  await data.close();
+testMongo(
+  'MongoDB cached native collection() cursor methods stay gated and chainable after close()',
+  async () => {
+    const data = createData();
+    const users = data.model('users', { fields: { name: 'string' } });
+    await data.open();
+    await users.findMany();
+    const cachedCollection = data.native.collection('users');
+    const cachedForIndexes = data.native.collection('users');
+    await data.close();
 
-  const cursor = cachedCollection.find({});
-  expect(cursor).not.toBeInstanceOf(Promise);
-  await expect(cursor.toArray()).rejects.toMatchObject({ code: 'not_connected' });
-  await expect(
-    cachedCollection.find({}).sort({ name: 1 }).limit(1).toArray(),
-  ).rejects.toMatchObject({ code: 'not_connected' });
-  await expect(cachedForIndexes.listIndexes().toArray()).rejects.toMatchObject({
-    code: 'not_connected',
-  });
-});
+    const cursor = cachedCollection.find({});
+    expect(cursor).not.toBeInstanceOf(Promise);
+    await expect(cursor.toArray()).rejects.toMatchObject({ code: 'not_connected' });
+    await expect(
+      cachedCollection.find({}).sort({ name: 1 }).limit(1).toArray(),
+    ).rejects.toMatchObject({ code: 'not_connected' });
+    await expect(cachedForIndexes.listIndexes().toArray()).rejects.toMatchObject({
+      code: 'not_connected',
+    });
+  },
+);
 
 // B-5/R-5: `open()` connecting to an address nothing is listening on must reject with a portable
 // `DataError`, not a raw driver `MongoServerSelectionError` - the same normalization every other
 // adapter call site gets via `mongoError()` (see open.ts).
-test('MongoDB open() normalizes a connection failure into a DataError', async () => {
+testMongo('MongoDB open() normalizes a connection failure into a DataError', async () => {
   const database = databaseName();
   const unreachable = new Data({
     name: 'unreachable',
@@ -577,7 +604,7 @@ async function seedRaceRow() {
   return { database, row };
 }
 
-test(
+testMongo(
   'MongoDB settles a real two-connection optimistic write race atomically, with data untouched on conflict',
   async () => {
     const { database, row } = await seedRaceRow();
@@ -612,7 +639,7 @@ test(
   RACE_TIMEOUT,
 );
 
-test(
+testMongo(
   'MongoDB strict-serial updates produce the same result pattern as the two-connection race, so the pattern alone does not prove physical overlap',
   async () => {
     const { database, row } = await seedRaceRow();
@@ -651,30 +678,33 @@ test(
 // Optional-peer-dependency failure message.
 // -------------------------------------------------------------------------------------------
 
-test('MongoDB missing-driver failure is a DataError with the installation command', async () => {
-  const packagePath = fileURLToPath(new URL('../../../node_modules/mongodb', import.meta.url));
-  const hiddenPath = `${packagePath}-data-missing-${crypto.randomUUID()}`;
-  try {
-    renameSync(packagePath, hiddenPath);
-    const entry = new URL('../../../modules/data/adapters/mongo/open.ts', import.meta.url).href;
-    const script = `import { openMongoSession } from ${JSON.stringify(entry)};
+testMongo(
+  'MongoDB missing-driver failure is a DataError with the installation command',
+  async () => {
+    const packagePath = fileURLToPath(new URL('../../../node_modules/mongodb', import.meta.url));
+    const hiddenPath = `${packagePath}-data-missing-${crypto.randomUUID()}`;
+    try {
+      renameSync(packagePath, hiddenPath);
+      const entry = new URL('../../../modules/data/adapters/mongo/open.ts', import.meta.url).href;
+      const script = `import { openMongoSession } from ${JSON.stringify(entry)};
 try { await openMongoSession({ name: 'missing', dialect: 'mongo', url: 'mongodb://ignored', database: 'ignored' }); }
 catch (error) { console.log(JSON.stringify({ code: error.code, name: error.constructor.name, message: error.message, cause: error.cause?.constructor?.name })); }`;
-    const child = Bun.spawn({
-      cmd: [process.execPath, '--eval', script],
-      stdout: 'pipe',
-      stderr: 'pipe',
-    });
-    const output = await new Response(child.stdout).text();
-    const errorOutput = await new Response(child.stderr).text();
-    expect({ exitCode: await child.exited, errorOutput, output }).toMatchObject({ exitCode: 0 });
-    expect(JSON.parse(output)).toMatchObject({
-      code: 'unsupported',
-      name: 'DataError',
-      message: expect.stringContaining('bun add mongodb'),
-      cause: expect.any(String),
-    });
-  } finally {
-    renameSync(hiddenPath, packagePath);
-  }
-});
+      const child = Bun.spawn({
+        cmd: [process.execPath, '--eval', script],
+        stdout: 'pipe',
+        stderr: 'pipe',
+      });
+      const output = await new Response(child.stdout).text();
+      const errorOutput = await new Response(child.stderr).text();
+      expect({ exitCode: await child.exited, errorOutput, output }).toMatchObject({ exitCode: 0 });
+      expect(JSON.parse(output)).toMatchObject({
+        code: 'unsupported',
+        name: 'DataError',
+        message: expect.stringContaining('bun add mongodb'),
+        cause: expect.any(String),
+      });
+    } finally {
+      renameSync(hiddenPath, packagePath);
+    }
+  },
+);

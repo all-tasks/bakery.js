@@ -11,7 +11,7 @@
 // `DATA_MONGO_URL` host, restoring end-to-end connectivity for the exact same config a second
 // `open()` reuses. The port is reserved once at module load (`createOpenFailureCase()` itself must
 // stay synchronous - the contract calls it without `await`, see contract/lifecycle.js).
-import { afterEach } from 'bun:test';
+import { afterEach, test } from 'bun:test';
 import net from 'node:net';
 import { createContext } from '#lib/context';
 import { runSteps } from '#lib/steps';
@@ -22,6 +22,10 @@ import { runNativeValuesContract } from './contract/native-values.js';
 import { runContractSuite } from './contract/suite.js';
 
 const url = process.env.DATA_MONGO_URL ?? 'mongodb://127.0.0.1:27017';
+
+// External database contract tests are opt-in: CI sets DATA_MONGO_URL; a local run
+// without it skips the suite instead of failing to reach a server.
+const hasMongoDatabase = Boolean(process.env.DATA_MONGO_URL);
 const databases = new Set();
 
 function databaseName(key = crypto.randomUUID()) {
@@ -190,6 +194,7 @@ async function runContextStep(step, inspect) {
 }
 
 afterEach(async () => {
+  if (!hasMongoDatabase) return;
   for (const database of databases) await dropDatabase(database).catch(() => {});
   databases.clear();
   if (activeProxy) {
@@ -198,14 +203,18 @@ afterEach(async () => {
   }
 });
 
-runContractSuite({
-  cleanup: async () => {},
-  createData,
-  createOpenFailureCase,
-  createSchemaDriftCase,
-  name: 'mongo',
-  runContextStep,
-});
-runNativeValuesContract({ createNonPortableValueCase, name: 'mongo' });
-runIndexSubstitutionContract({ createIndexSubstituteDriftCase, name: 'mongo' });
-runFirstPrepareContract({ createData, createRecoverableFirstPrepareCase, name: 'mongo' });
+if (hasMongoDatabase) {
+  runContractSuite({
+    cleanup: async () => {},
+    createData,
+    createOpenFailureCase,
+    createSchemaDriftCase,
+    name: 'mongo',
+    runContextStep,
+  });
+  runNativeValuesContract({ createNonPortableValueCase, name: 'mongo' });
+  runIndexSubstitutionContract({ createIndexSubstituteDriftCase, name: 'mongo' });
+  runFirstPrepareContract({ createData, createRecoverableFirstPrepareCase, name: 'mongo' });
+} else {
+  test.skip('MongoDB contract suite requires DATA_MONGO_URL', () => {});
+}

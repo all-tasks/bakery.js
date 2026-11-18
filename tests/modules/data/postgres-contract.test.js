@@ -1,4 +1,4 @@
-import { afterEach } from 'bun:test';
+import { afterEach, test } from 'bun:test';
 import { createContext } from '#lib/context';
 import { runSteps } from '#lib/steps';
 import Data from '../../../modules/data/index.js';
@@ -8,6 +8,10 @@ import { runNativeValuesContract } from './contract/native-values.js';
 import { runContractSuite } from './contract/suite.js';
 
 const url = process.env.DATA_PG_URL ?? 'postgres://bakery:bakery@127.0.0.1:55432/bakery_test';
+
+// External database contract tests are opt-in: CI sets DATA_PG_URL; a local run
+// without it skips the suite instead of failing to reach a server.
+const hasPostgresDatabase = Boolean(process.env.DATA_PG_URL);
 const schemas = new Set();
 const databases = new Set();
 function schema(key = crypto.randomUUID()) {
@@ -152,26 +156,31 @@ async function createRecoverableFirstPrepareCase() {
   };
 }
 afterEach(async () => {
+  if (!hasPostgresDatabase) return;
   for (const name of schemas) await admin(`DROP SCHEMA IF EXISTS "${name}" CASCADE`);
   schemas.clear();
   for (const database of databases) await admin(`DROP DATABASE IF EXISTS "${database}"`);
   databases.clear();
 });
-runContractSuite({
-  name: 'postgres',
-  createData: wrappedCreate,
-  createOpenFailureCase,
-  createSchemaDriftCase,
-  cleanup: async () => {},
-  runContextStep: async (step, inspect) => {
-    const context = createContext(new Request('http://contract.test/'));
-    await runSteps([step, inspect], context);
-  },
-});
-runNativeValuesContract({ createNonPortableValueCase, name: 'postgres' });
-runIndexSubstitutionContract({ createIndexSubstituteDriftCase, name: 'postgres' });
-runFirstPrepareContract({
-  createData: wrappedCreate,
-  createRecoverableFirstPrepareCase,
-  name: 'postgres',
-});
+if (hasPostgresDatabase) {
+  runContractSuite({
+    name: 'postgres',
+    createData: wrappedCreate,
+    createOpenFailureCase,
+    createSchemaDriftCase,
+    cleanup: async () => {},
+    runContextStep: async (step, inspect) => {
+      const context = createContext(new Request('http://contract.test/'));
+      await runSteps([step, inspect], context);
+    },
+  });
+  runNativeValuesContract({ createNonPortableValueCase, name: 'postgres' });
+  runIndexSubstitutionContract({ createIndexSubstituteDriftCase, name: 'postgres' });
+  runFirstPrepareContract({
+    createData: wrappedCreate,
+    createRecoverableFirstPrepareCase,
+    name: 'postgres',
+  });
+} else {
+  test.skip('PostgreSQL contract suite requires DATA_PG_URL', () => {});
+}
