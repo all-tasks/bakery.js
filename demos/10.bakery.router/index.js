@@ -1,97 +1,121 @@
 #!/usr/bin/env bun
 
-import Bakery from '#bakery';
+import assert from 'node:assert/strict';
 
+import Bakery from '#bakery';
 import { Router } from '#modules';
 
 const port = 6010;
+const host = `http://localhost:${port}`;
 
-const bakery = new Bakery({
-  port,
-});
-
-const router = new Router({
-  prefix: '/api',
-});
-
-router.addMethodSteps('GET', async function getMethod() {
-  console.info('this is a "GET" method request');
-  await this.steps.next();
-});
+const bakery = new Bakery({ port });
+const router = new Router({ prefix: '/api' });
 
 router.addGlobalSteps(async function logger() {
-  console.info(`request "${this.request.method}:${this.request.path}"`);
+  console.info(`-> ${this.request.method} ${this.request.path}`);
   await this.steps.next();
-  console.info(`response "${this.request.method}:${this.request.path}"`);
+  console.info(`<- ${this.response.status} ${this.request.method} ${this.request.path}`);
 });
 
-router.addRoute('GET:/users', async function getUsers() {
-  console.info(JSON.stringify({ query: this.request.query }));
-  this.response.body = 'get users';
+router.addMethodSteps('GET', async function markGet() {
+  this.response.headers.set('x-get-method-step', '1');
+  await this.steps.next();
+});
+
+// `batch` registers multiple routes in one call.
+router.batch([
+  [
+    'GET:/ping',
+    async function ping() {
+      this.response.body = 'pong';
+      return this.steps.next();
+    },
+  ],
+  [
+    'POST:/orders/:id',
+    async function updateOrder() {
+      this.response.body = `order ${this.request.params.id}`;
+      return this.steps.next();
+    },
+  ],
+]);
+
+// Path priority: exact > :param > wildcard, independent of registration order.
+router.addRoute('GET:/users/current', async function currentUser() {
+  this.response.body = 'current user';
   return this.steps.next();
 });
 
 router.addRoute('GET:/users/:id', async function getUser() {
-  console.info(JSON.stringify({ params: this.request.params }));
+  this.response.body = `user ${this.request.params.id}`;
   return this.steps.next();
 });
 
-router.addRoute('GET:/path/a', async function getPath() {
-  console.info(JSON.stringify({ router: 'GET:/path/a', path: this.request.path }));
+router.addRoute('GET:/users/*', async function usersRest() {
+  this.response.body = `users rest: ${this.request.params['*']}`;
   return this.steps.next();
 });
 
-router.addRoute('GET:/path/*', async function getPath() {
-  console.info(JSON.stringify({ router: 'GET:/path/*', path: this.request.path }));
-  this.response.body = { router: 'GET:/path/*', path: this.request.path };
+// `ALL` answers every method; a specific method would win over it.
+router.addRoute('ALL:/echo', async function echo() {
+  this.response.body = `${this.request.method} ${this.request.path}`;
   return this.steps.next();
 });
+
+// `Route.meta` is the operation-level extension point.
+const metaRoute = router.addRoute('GET:/meta', async function metaRoute() {
+  this.response.body = 'meta route';
+  return this.steps.next();
+});
+metaRoute.updateMeta({ title: 'meta route' });
+
+// Merge another router that shares the same prefix.
+const teams = new Router({ prefix: '/api' });
+teams.addRoute('GET:/teams', async function getTeams() {
+  this.response.body = 'teams';
+  return this.steps.next();
+});
+router.merge(teams);
+
+// Load a route module from disk with Bun's native glob (`Bun.Glob`).
+await router.globMerge(`${import.meta.dir}/partners*.js`);
 
 bakery.addSteps(router.routing());
 
-const host = `http://localhost:${port}`;
+async function call(method, path, expectedStatus, expectedBody) {
+  const response = await fetch(`${host}${path}`, { method });
+  const text = await response.text();
 
-await fetch(`${host}/api/users?role=admin`)
-  .then((res) => {
-    console.debug(res);
-    return res.text();
-  })
-  .then((res) => {
-    if (res) console.debug(`fetch: ${res}`);
-  });
+  console.info(
+    `${method.padEnd(5)} ${path.padEnd(20)} -> ${response.status} ${JSON.stringify(text)}`,
+  );
+  assert.equal(response.status, expectedStatus, `${method} ${path} status`);
+  if (expectedBody !== undefined) {
+    assert.equal(text, expectedBody, `${method} ${path} body`);
+  }
 
-await fetch(`${host}/api/users/100`)
-  .then((res) => {
-    console.debug(res);
-    return res.text();
-  })
-  .then((res) => {
-    if (res) console.debug(`fetch: ${res}`);
-  });
+  return response;
+}
 
-await fetch(`${host}/api/users`, { method: 'POST' })
-  .then((res) => {
-    console.debug(res);
-    return res.text();
-  })
-  .then((res) => {
-    if (res) console.debug(`fetch: ${res}`);
-  });
+try {
+  const current = await call('GET', '/api/users/current', 200, 'current user');
+  assert.equal(current.headers.get('x-get-method-step'), '1');
 
-await fetch(`${host}/api/accounts`)
-  .then((res) => {
-    console.debug(res);
-    return res.text();
-  })
-  .then((res) => {
-    if (res) console.debug(`fetch: ${res}`);
-  });
+  await call('GET', '/api/users/42', 200, 'user 42'); // param
+  await call('GET', '/api/users/a/b', 200, 'users rest: a/b'); // wildcard capture
+  await call('GET', '/api/ping', 200, 'pong'); // batch
+  await call('POST', '/api/orders/7', 200, 'order 7');
+  await call('GET', '/api/orders/7', 405); // node exists, method does not
+  await call('GET', '/api/missing', 404); // no node
+  await call('PATCH', '/api/echo', 200, 'PATCH /api/echo'); // ALL
+  await call('GET', '/api/teams', 200, 'teams'); // merge
+  await call('GET', '/api/partners', 200, 'partners'); // globMerge
+  await call('GET', '/api/meta', 200, 'meta route'); // Route.meta
 
-await fetch(`${host}/api/path/a/b`)
-  .then((res) => {
-    console.debug(res);
-    return res.text();
-  })
-  .then((res) => {
-    if (res) console.debug(`fetch: ${res}`);
-  });
+  const routes = router.getAllRoutes('object');
+
+  console.info(JSON.stringify({ routeCount: Object.keys(routes).length }));
+  console.info(JSON.stringify({ routeMeta: routes['GET:/api/meta'].meta }));
+} finally {
+  bakery.server.stop();
+}

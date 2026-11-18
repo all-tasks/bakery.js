@@ -1,10 +1,19 @@
-import Path from 'node:path';
-import glob from 'fast-glob';
 import type { Context, Step } from '#lib/types';
 
+import scanGlobFiles from './glob.js';
 import Node from './Node.js';
 import Route from './Route.js';
 import validateArgument from './validateArgument.js';
+
+/** Constructor options for a router. */
+export interface RouterOptions {
+  /** Path prefix shared by every route of this router. Defaults to `''`. */
+  prefix?: string;
+  /** Steps applied to every request of the matching method. */
+  methodSteps?: Record<string, Step[]>;
+  /** Steps keyed by response status; currently stored but not invoked by `routing()`. */
+  statusSteps?: Record<number, Step[]>;
+}
 
 // biome-ignore lint/suspicious/noUnsafeDeclarationMerging: factory methods (GET/POST/...) are assigned onto Router.prototype below, not by the class body
 class Router {
@@ -18,8 +27,8 @@ class Router {
 
   #statusSteps: Record<number, Step[]> = {};
 
-  constructor({ prefix = '', methodSteps = {}, statusSteps = {} } = {}) {
-    validateArgument.all({ prefix, methodSteps });
+  constructor({ prefix = '', methodSteps = {}, statusSteps = {} }: RouterOptions = {}) {
+    validateArgument.all({ prefix, methodSteps, statusSteps });
 
     this.#prefix = prefix;
 
@@ -34,9 +43,20 @@ class Router {
         this.#currentNode = this.#currentNode.addNode(segment);
       });
 
-    this.#methodSteps = structuredClone(methodSteps);
+    // Copy the step lists key by key instead of `structuredClone`: steps are functions, which
+    // `structuredClone` rejects with a DataCloneError. Copying the arrays also keeps later
+    // external mutations from reaching the router.
+    this.#methodSteps = {};
 
-    this.#statusSteps = structuredClone(statusSteps);
+    for (const [method, steps] of Object.entries(methodSteps)) {
+      this.#methodSteps[method] = [...(steps as Step[])];
+    }
+
+    this.#statusSteps = {};
+
+    for (const [status, steps] of Object.entries(statusSteps)) {
+      this.#statusSteps[Number(status)] = [...(steps as Step[])];
+    }
 
     this.#defineProperties();
   }
@@ -133,7 +153,12 @@ class Router {
 
     validateArgument.all({ method, steps });
 
-    (this.#methodSteps[method] ??= []).push(...steps);
+    // Replace the record rather than mutating the array in place: the `methodSteps` getter caches
+    // its frozen view by record identity, so a new record is what invalidates that cache.
+    this.#methodSteps = {
+      ...this.#methodSteps,
+      [method]: [...(this.#methodSteps[method] ?? []), ...steps],
+    };
 
     return this;
   }
@@ -159,7 +184,10 @@ class Router {
 
     validateArgument.all({ status, steps });
 
-    (this.#statusSteps[status] ??= []).push(...steps);
+    this.#statusSteps = {
+      ...this.#statusSteps,
+      [status]: [...(this.#statusSteps[status] ?? []), ...steps],
+    };
 
     return this;
   }
@@ -216,11 +244,16 @@ class Router {
       throw new TypeError('argument globPath must be a non-empty string');
     }
     try {
-      const files = await glob(globPath);
+      const files = await scanGlobFiles(globPath);
+
+      // Log every file before importing it so a glob-based merge can be audited from the console.
+      for (const file of files) {
+        console.info(`globMerge: ${file}`);
+      }
 
       await Promise.all(
         files.map((file) =>
-          import(Path.resolve(file))
+          import(file)
             .then((module) => {
               const router = module?.default || module.router;
 
@@ -246,9 +279,10 @@ class Router {
     }
   }
 
-  // biome-ignore lint/complexity/noExcessiveLinesPerFunction: frozen legacy debt, see docs.local size budget
+  // biome-ignore lint/complexity/noExcessiveLinesPerFunction: frozen debt, see docs.local size budget
   routing() {
-    const { routeTree, methodSteps } = this;
+    const router = this;
+    const { routeTree } = this;
 
     interface StackEntry {
       index: number;
@@ -257,7 +291,7 @@ class Router {
       params: Record<string, string>;
     }
 
-    // biome-ignore lint/complexity/noExcessiveCognitiveComplexity lint/complexity/noExcessiveLinesPerFunction: frozen legacy debt, see docs.local size budget
+    // biome-ignore lint/complexity/noExcessiveCognitiveComplexity lint/complexity/noExcessiveLinesPerFunction: frozen debt, see docs.local size budget
     return async function routing(this: Context) {
       try {
         const { method, path } = this.request;
@@ -265,7 +299,12 @@ class Router {
         const segments = path.split('/').filter(Boolean);
 
         const stack: StackEntry[] = [
-          { index: -1, node: routeTree, steps: routeTree.steps, params: {} },
+          {
+            index: -1,
+            node: routeTree,
+            steps: routeTree.steps,
+            params: Object.create(null) as Record<string, string>,
+          },
         ];
 
         let matchedNode: Node | undefined;
@@ -274,8 +313,7 @@ class Router {
         let matchedParams: Record<string, string> | undefined;
 
         while (stack.length) {
-          const current = stack.pop();
-          if (current?.node === undefined) continue;
+          const current = stack.pop()!;
           const { index, node, steps, params } = current;
 
           const newIndex = index + 1;
@@ -284,7 +322,7 @@ class Router {
             matchedNode = node;
             matchedRoute = node.routes[method] || node.routes.ALL;
             if (matchedRoute) {
-              matchedSteps = steps.concat(methodSteps[method] || [], matchedRoute.steps);
+              matchedSteps = steps.concat(router.methodSteps[method] || [], matchedRoute.steps);
               matchedParams = params;
               break;
             }
@@ -297,7 +335,10 @@ class Router {
             // lower priority first push to stack
 
             if (wildcardNode) {
-              const wildcardParams = Object.assign({}, params);
+              const wildcardParams = Object.assign(
+                Object.create(null) as Record<string, string>,
+                params,
+              );
               wildcardParams['*'] = segments.slice(newIndex).join('/');
               stack.push({
                 index: segments.length - 1,
@@ -307,7 +348,10 @@ class Router {
               });
             }
             if (paramNode) {
-              const newParams = Object.assign({}, params);
+              const newParams = Object.assign(
+                Object.create(null) as Record<string, string>,
+                params,
+              );
               paramNode.params.forEach((param) => {
                 if (newParams[param] !== undefined) {
                   console.warn(`param ${param} already exists, will be overwritten`);
@@ -348,7 +392,11 @@ class Router {
 
         this.request.params = Object.freeze(matchedParams);
 
-        this.steps.after(...(matchedSteps as Step[]));
+        // A route may be registered without any step; `steps.after()` rejects an empty list, so
+        // only splice when there is something to splice.
+        if ((matchedSteps as Step[]).length) {
+          this.steps.after(...(matchedSteps as Step[]));
+        }
 
         return this.steps.next();
       } catch (error) {

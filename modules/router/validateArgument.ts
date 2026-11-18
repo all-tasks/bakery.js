@@ -1,6 +1,8 @@
 import http from 'node:http';
 
-const validMethods = http.METHODS || ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'];
+// `ALL` is a router sentinel (matches every method), not an HTTP method, but it is a valid route
+// key and must not warn.
+const validMethods = new Set([...http.METHODS, 'ALL']);
 
 interface Validators {
   [key: string]: (value: unknown) => void;
@@ -11,7 +13,7 @@ const validateArgument: Validators = {
     if (typeof value !== 'string' || !value.match(/^[A-Z-]+$/)) {
       throw new TypeError('method must be an uppercase string, like "GET" or "POST"');
     }
-    if (!validMethods.includes(value)) {
+    if (!validMethods.has(value)) {
       console.warn(`method "${value}" is not a valid HTTP method`);
     }
   },
@@ -51,6 +53,21 @@ const validateArgument: Validators = {
     }
     Object.entries(value).forEach(([key, val]) => {
       validateArgument.method(key);
+      validateArgument.steps(val);
+    });
+  },
+
+  statusSteps(value) {
+    if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+      throw new TypeError('statusSteps must be an object');
+    }
+    Object.entries(value).forEach(([key, val]) => {
+      const status = Number(key);
+
+      if (!Number.isInteger(status) || status < 100 || status > 599) {
+        throw new TypeError('statusSteps keys must be status codes between 100 and 599');
+      }
+
       validateArgument.steps(val);
     });
   },

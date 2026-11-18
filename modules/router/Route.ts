@@ -67,7 +67,7 @@ class Route {
   declare readonly path: string;
   declare readonly steps: Step[];
   declare readonly proxy: Route;
-  declare readonly meta: Record<string, unknown>;
+  declare readonly meta: Readonly<Record<string, unknown>>;
 
   addSteps(...steps: Step[]) {
     if (steps.length === 0) {
@@ -93,7 +93,9 @@ class Route {
   }
 
   toString(space?: number) {
-    return JSON.stringify(this, ['method', 'path', 'meta'], space);
+    // Build the output object explicitly: the previous array replacer also filtered nested
+    // properties, so any non-empty `meta` object was serialized as `{}`.
+    return JSON.stringify({ method: this.method, path: this.path, meta: this.meta }, null, space);
   }
 
   static parseRoutePath(routePath: unknown) {

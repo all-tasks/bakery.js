@@ -35,6 +35,8 @@
     "PRIMARYKEY",
     "trunc",
     "tmpdb",
-    "descheduled"
+    "descheduled",
+    "extglob",
+    "globmerge"
   ]
 }

@@ -6,7 +6,7 @@
 // Breaking change: the old `meta.schema = { params, query, body }` shape is gone and is rejected
 // with an explicit migration message instead of being silently ignored.
 
-import type { Route } from '#modules/router';
+import type { RouteView } from '#lib/types';
 
 /** Registry id of a schema; the same id may be reused across request and response slots. */
 type SchemaRef = string;
@@ -62,7 +62,7 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function routeLocation(route: Route): string {
+function routeLocation(route: RouteView): string {
   // `Route.path` already carries the method prefix (`GET:/users/:id`); plain route stubs used in
   // unit tests carry only the path, so only add the method when it is not already there.
   const path = route.path.startsWith(`${route.method}:`)
@@ -293,7 +293,7 @@ function readResponses(raw: unknown, location: string): HTTPResponsesContract {
 }
 
 /** Reads `route.meta`, rejecting the removed `meta.schema` namespace with a migration message. */
-function readMeta(route: Route | undefined): Record<string, unknown> | undefined {
+function readMeta(route: RouteView | undefined): Record<string, unknown> | undefined {
   if (route === undefined) {
     return undefined;
   }
@@ -324,11 +324,11 @@ function readMeta(route: Route | undefined): Record<string, unknown> | undefined
  *                4xx) naming the route, the offending key and the expected shape; a legacy
  *                `meta.schema` is rejected with an explicit migration message.
  *
- * @param {Route | undefined} route - `context.route`, or any route from the router.
+ * @param {RouteView | undefined} route - `context.route`, or any route from the router.
  *
  * @returns {HTTPContract | undefined} Normalized contract; `responses` is `{}` when undeclared.
  */
-function readContract(route: Route | undefined): HTTPContract | undefined {
+function readContract(route: RouteView | undefined): HTTPContract | undefined {
   if (route === undefined) {
     return undefined;
   }

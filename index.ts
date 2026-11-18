@@ -4,6 +4,7 @@ export default Bakery;
 
 export { Bakery, errorBoundary, HttpError, jsonErrorHandler } from '#lib';
 export type {
+  BakeryOptions,
   BodyType,
   Context,
   Cookies,
@@ -11,6 +12,7 @@ export type {
   ProvideHandle,
   Req,
   Res,
+  RouteView,
   Step,
 } from '#lib/types';
 export * from '#modules';

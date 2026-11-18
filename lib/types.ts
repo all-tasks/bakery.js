@@ -1,7 +1,5 @@
 import type { ServeOptions } from 'bun';
 
-import type { Route } from '#modules/router';
-
 import type { BodyType, Req } from './request';
 import type { Res } from './response';
 
@@ -34,11 +32,23 @@ export interface ProvideHandle<T extends object = Record<string, unknown>> {
   seal(): void;
 }
 
+/**
+ * Structural view of the matched route exposed on `Context.route`. Both the active router and the
+ * frozen legacy router satisfy it; the runtime value is the route's read-only proxy (data fields
+ * only; the proxy hides methods).
+ */
+export interface RouteView {
+  readonly method: string;
+  readonly path: string;
+  readonly steps: readonly Step[];
+  readonly meta: Readonly<Record<string, unknown>>;
+}
+
 export interface Context {
   req: Request;
   request: Req;
   response: Res;
-  route?: Route;
+  route?: RouteView;
   /** bakery-generated request id, always present. */
   requestId: string;
   /** value of the incoming `X-Request-Id` header, if the client sent one. */
